@@ -7,3 +7,7 @@ __pycache__/
 *.pyc
 .venv/
 runs/_dev_archive/
+
+# Salesforce CLI local state
+.sf/
+.sfdx/
