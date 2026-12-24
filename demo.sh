@@ -23,7 +23,7 @@ printf '%s\n' "${DIM}Runs fully offline. No API keys, no network calls.${OFF}"
 
 beat "STEP 1 — clean lead, hot score, routed around a rep on vacation" \
      "Exact domain match, hot propensity score. EMEA rep is unavailable, so it skips and audits that."
-uv run python -m revenue_engine.demo data/inbound/lead_001.json --fresh
+uv run python -m revenue_engine.demo data/inbound/lead_001.json --fresh --renew
 
 beat "STEP 2 — human approves; the system applies exactly what was shown" \
      "The assignment only fires after a human says yes."
