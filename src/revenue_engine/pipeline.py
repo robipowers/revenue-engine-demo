@@ -489,13 +489,12 @@ def _find_pending_lead_id_by_path(lead_path: Path | str, runs_dir) -> str | None
 
 
 def _resolve_from_state(lead_id: str, approve: bool, llm: bool, runs_dir,
-                        proposal_id: str | None = None) -> dict | None:
+                        proposal_id: str | None = None) -> dict:
     """Approve/reject state machine, consulted BEFORE any pipeline re-run.
 
-    Returns a result dict when the stored state fully answers the request,
-    None when a fresh run is required (no pending, no resolved record).
-    Raises ValueError (fail closed) on a corrupt pending proposal: the
-    operator must never have an unseen, re-computed proposal auto-applied.
+    Returns the outcome of the stored proposal. Raises ValueError (fail
+    closed) when there is no stored proposal or it is corrupt: nobody can
+    approve a proposal that was never shown.
     """
     pending_file = _pending_path(lead_id, runs_dir)
     if pending_file.exists():
@@ -535,7 +534,18 @@ def _resolve_from_state(lead_id: str, approve: bool, llm: bool, runs_dir,
             "status": resolved["disposition"],
             "idempotent_replay": True,
         }
-    return None
+    audit.append(
+        stage="approval_refused",
+        lead_id=lead_id,
+        inputs={"requested": "approve" if approve else "reject"},
+        decision={"reason": "no_proposal_shown_yet"},
+        rule_fired="nothing_to_approve",
+        runs_dir=runs_dir,
+    )
+    raise ValueError(
+        f"no proposal is waiting for lead {lead_id!r}; run it WITHOUT "
+        "--approve/--reject, read the proposal, then decide"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +601,8 @@ def run(
              True -> apply the assignment (a stored pending proposal, when
              one exists, is applied as-is without re-running the pipeline);
              False -> route to human review (likewise consumes any pending).
+             A lead with no stored proposal is refused (audited as
+             approval_refused): a person has to see a proposal first.
     proposal_id: when set on an approve/reject, the stored proposal must
              carry exactly this id — a mismatch fails closed (audited as
              stale_approval_rejected) instead of applying a proposal the
@@ -599,11 +611,11 @@ def run(
            dataset gets a frozen clock, so scores stay meaningful on any
            demo day instead of decaying with the real calendar.
     """
-    # HITL integrity: an approve/reject consults stored state FIRST — it
+    # HITL integrity: an approve/reject only ever acts on stored state — it
     # consumes the STORED proposal (the one the human actually saw) or
-    # replays the recorded disposition, and only falls through to a fresh
-    # run when neither exists. Rotation state can therefore never advance
-    # twice for one lead across pending -> approve -> repeat-approve.
+    # replays the recorded disposition. It never starts a run, so rotation
+    # state can never advance twice for one lead across pending -> approve
+    # -> repeat-approve.
     if approve is not None:
         lead_id = _extract_lead_id(lead_path)
         if lead_id is None:
@@ -611,10 +623,8 @@ def run(
             # proposal (which remembers its lead_path) is still approvable.
             lead_id = _find_pending_lead_id_by_path(lead_path, runs_dir)
         if lead_id is not None:
-            resolution = _resolve_from_state(lead_id, approve, llm, runs_dir,
-                                             proposal_id=proposal_id)
-            if resolution is not None:
-                return resolution
+            return _resolve_from_state(lead_id, approve, llm, runs_dir,
+                                       proposal_id=proposal_id)
 
     # Reading, parsing and validating the lead sit INSIDE the audited
     # failure boundary: a malformed payload leaves a pipeline_error record,
@@ -641,30 +651,29 @@ def run(
     # plain preview run returns THAT proposal instead of computing a new
     # one. Only an explicit renew supersedes it.
     superseded_id: str | None = None
-    if approve is None:
-        existing = _load_pending(lead_id, runs_dir)
-        if existing is not None:
-            if not renew:
-                return {
-                    "lead_id": lead_id,
-                    "stages": [],
-                    "llm": llm,
-                    "proposal": existing["proposal"],
-                    "status": "pending_approval",
-                    "pending_replayed": True,
-                }
-            # The old proposal stays on disk until its replacement is
-            # stored: a renew that dies mid-run leaves the human with a
-            # proposal they can still approve, and nothing is recorded as
-            # superseded because nothing was.
-            superseded_id = existing["proposal"].get("proposal_id")
+    existing = _load_pending(lead_id, runs_dir)
+    if existing is not None:
+        if not renew:
+            return {
+                "lead_id": lead_id,
+                "stages": [],
+                "llm": llm,
+                "proposal": existing["proposal"],
+                "status": "pending_approval",
+                "pending_replayed": True,
+            }
+        # The old proposal stays on disk until its replacement is
+        # stored: a renew that dies mid-run leaves the human with a
+        # proposal they can still approve, and nothing is recorded as
+        # superseded because nothing was.
+        superseded_id = existing["proposal"].get("proposal_id")
 
     stages: list[dict] = []
     result: dict = {"lead_id": lead_id, "stages": stages, "llm": llm}
     try:
         return _execute(
             lead, lead_id, stages, result,
-            llm=llm, approve=approve, runs_dir=runs_dir,
+            llm=llm, runs_dir=runs_dir,
             db_path=db_path, model_path=model_path, as_of=as_of,
             lead_path=lead_path, superseded_id=superseded_id,
         )
@@ -692,7 +701,6 @@ def _execute(
     stages: list[dict],
     result: dict,
     llm: bool,
-    approve: bool | None,
     runs_dir,
     db_path,
     model_path,
@@ -885,55 +893,22 @@ def _execute(
         ),
     )
 
-    if approve is True:
-        outbox = _write_outbox(lead_id, proposal, runs_dir)
+    # Persist the pending proposal so a later approve/reject acts on
+    # EXACTLY this proposal instead of re-running the pipeline.
+    _store_pending(lead_id, proposal, runs_dir, lead_path=lead_path)
+    if superseded_id is not None:
+        # Recorded only now, because only now was anything replaced.
         _record(
             stages,
             audit.append(
-                stage="assignment_applied",
+                stage="pending_superseded",
                 lead_id=lead_id,
-                inputs={"proposal": proposal},
-                decision={"rep": decision.rep, "territory": decision.territory,
-                          "priority": decision.priority,
-                          "proposal_id": proposal["proposal_id"],
-                          "outbox": outbox},
-                rule_fired="human_approved",
+                inputs={"superseded_proposal_id": superseded_id,
+                        "replacement_proposal_id": proposal["proposal_id"]},
+                decision={"reason": "explicit_renew"},
+                rule_fired="pending_superseded",
                 runs_dir=runs_dir,
             ),
         )
-        result["status"] = "assignment_applied"
-        _store_resolved(lead_id, result["status"], proposal, runs_dir)
-    elif approve is False:
-        _record(
-            stages,
-            audit.append(
-                stage="routed_to_review",
-                lead_id=lead_id,
-                inputs={"proposal": proposal},
-                decision={"disposition": "manual_review_queue"},
-                rule_fired="human_rejected",
-                runs_dir=runs_dir,
-            ),
-        )
-        result["status"] = "routed_to_review"
-        _store_resolved(lead_id, result["status"], proposal, runs_dir)
-    else:
-        # Persist the pending proposal so a later approve/reject acts on
-        # EXACTLY this proposal instead of re-running the pipeline.
-        _store_pending(lead_id, proposal, runs_dir, lead_path=lead_path)
-        if superseded_id is not None:
-            # Recorded only now, because only now was anything replaced.
-            _record(
-                stages,
-                audit.append(
-                    stage="pending_superseded",
-                    lead_id=lead_id,
-                    inputs={"superseded_proposal_id": superseded_id,
-                            "replacement_proposal_id": proposal["proposal_id"]},
-                    decision={"reason": "explicit_renew"},
-                    rule_fired="pending_superseded",
-                    runs_dir=runs_dir,
-                ),
-            )
-        result["status"] = "pending_approval"
+    result["status"] = "pending_approval"
     return result

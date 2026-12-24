@@ -185,6 +185,12 @@ def test_approve_resolves_pending(server):
     assert all(r["lead_id"] == "L-1001" for r in data["records"])
 
 
+def test_approving_an_unseen_lead_maps_to_409(server):
+    status, data = _post(server, "/api/approve", {"lead": "lead_001", "decision": "approve"})
+    assert status == 409 and "no proposal is waiting" in data["error"]
+    assert [r["stage"] for r in data["records"]] == ["approval_refused"]
+
+
 def test_corrupt_pending_maps_to_409(server, tmp_path):
     _post(server, "/api/run", {"lead": "lead_002", "fresh": True})
     pending = tmp_path / "pending" / "L-1002.json"

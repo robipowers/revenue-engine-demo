@@ -582,7 +582,7 @@ const AUD_PAIR = {
   routed_to_review:PAIR.bad, pending_superseded:PAIR.bad,
   stale_approval_rejected:PAIR.bad, pipeline_error:PAIR.bad,
   new_account:PAIR.cool, llm_unavailable:PAIR.mute,
-  pending_discarded:PAIR.bad, routing_state_reset:PAIR.mute,
+  pending_discarded:PAIR.bad, approval_refused:PAIR.bad, routing_state_reset:PAIR.mute,
 };
 function sq(name, cls){
   const [bg,fg]=tintOf(name);

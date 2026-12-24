@@ -68,6 +68,7 @@ def test_clean_lead_end_to_end_offline(tmp_path):
 
 
 def test_full_run_stages_in_order(tmp_path):
+    pipeline.run(LEAD_MESSY, runs_dir=tmp_path)
     pipeline.run(LEAD_MESSY, approve=True, runs_dir=tmp_path)
     stages = [s for s in _stages(tmp_path) if s != "routing_skip"]
     assert stages == [
@@ -95,6 +96,7 @@ def test_no_assignment_without_approval(tmp_path):
 
 
 def test_approve_applies_and_audits(tmp_path):
+    pipeline.run(LEAD_CLEAN, runs_dir=tmp_path)
     result = pipeline.run(LEAD_CLEAN, approve=True, runs_dir=tmp_path)
     assert result["status"] == "assignment_applied"
     records = _audit_records(tmp_path)
@@ -105,10 +107,19 @@ def test_approve_applies_and_audits(tmp_path):
 
 
 def test_reject_routes_to_review(tmp_path):
+    pipeline.run(LEAD_CLEAN, runs_dir=tmp_path)
     result = pipeline.run(LEAD_CLEAN, approve=False, runs_dir=tmp_path)
     assert result["status"] == "routed_to_review"
     assert _stages(tmp_path)[-1] == "routed_to_review"
     assert "assignment_applied" not in _stages(tmp_path)
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_a_lead_nobody_has_seen_cannot_be_approved_or_rejected(tmp_path, approve):
+    with pytest.raises(ValueError, match="no proposal is waiting"):
+        pipeline.run(LEAD_MESSY, approve=approve, runs_dir=tmp_path)
+    assert _stages(tmp_path) == ["approval_refused"]
+    assert not (tmp_path / "outbox").exists() and not (tmp_path / "resolved").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +130,8 @@ def test_two_fresh_runs_identical(tmp_path):
     # Separate runs_dirs: two genuinely fresh environments must produce the
     # same assignment. (A repeated approve inside ONE runs_dir is covered by
     # the idempotency test below and replays instead of re-running.)
-    first = pipeline.run(LEAD_MESSY, approve=True, runs_dir=tmp_path / "a")
-    second = pipeline.run(LEAD_MESSY, approve=True, runs_dir=tmp_path / "b")
+    first = pipeline.run(LEAD_MESSY, runs_dir=tmp_path / "a")
+    second = pipeline.run(LEAD_MESSY, runs_dir=tmp_path / "b")
     # proposal_id is the one deliberately unique field (each generated
     # proposal has its own identity); everything decided must be identical.
     strip = lambda p: {k: v for k, v in p.items() if k != "proposal_id"}
@@ -240,11 +251,12 @@ def test_offline_guarantee_full_pipeline_with_sockets_blocked(tmp_path, monkeypa
     monkeypatch.setattr(socket, "socket", _blocked)
     monkeypatch.setattr(socket, "create_connection", _blocked)
 
-    result = pipeline.run(LEAD_MESSY, approve=True, runs_dir=tmp_path)
-    assert result["status"] == "assignment_applied"
+    result = pipeline.run(LEAD_MESSY, runs_dir=tmp_path)
     for stage in result["stages"]:
         if stage["stage"] in ("tie_break", "intent_summary"):
             assert stage["fallback_used"] is True
+    approved = pipeline.run(LEAD_MESSY, approve=True, runs_dir=tmp_path)
+    assert approved["status"] == "assignment_applied"
 
 
 def test_no_top_level_anthropic_import():
