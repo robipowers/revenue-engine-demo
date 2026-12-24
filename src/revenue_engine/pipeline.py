@@ -544,7 +544,8 @@ def _resolve_from_state(lead_id: str, approve: bool, llm: bool, runs_dir,
     )
     raise ValueError(
         f"no proposal is waiting for lead {lead_id!r}; run it WITHOUT "
-        "--approve/--reject, read the proposal, then decide"
+        "--approve/--reject, read the proposal, then decide "
+        "(an unknown company has nothing to approve: create the account first)"
     )
 
 

@@ -144,6 +144,9 @@ def test_doubtful_match_waits_for_a_person_even_when_reps_are_free():
     ("Summit", "Summit Orthopedics"),
     ("Delta", "Delta Dental"),
     ("Pacific Capital", "Capital"),
+    ("Morgan Stanley UK", "Morgan Stanley"),
+    ("Northwestern Mutual", "Northwestern Mutual US"),
+    ("Cedar Capital Partners II", "Cedar Capital Partners"),
 ])
 def test_part_of_a_name_is_never_a_sure_match(typed, account):
     p = one(lead(Company=typed, Email="x@gmail.com"), org(accounts=[acct("001A", account)]))
@@ -155,6 +158,33 @@ def test_the_whole_name_beats_an_account_that_is_only_part_of_it():
     accounts = [acct("001A", "Delta"), acct("001B", "Delta Dental")]
     p = one(lead(Company="Delta Dental", Email="x@gmail.com"), org(accounts=accounts))
     assert p.match_status == "matched" and p.account_id == "001B"
+
+
+@pytest.mark.parametrize("typed,accounts", [
+    ("Meterhouse GmbH", ["Meterhouse Inc", "Meterhouse GmbH"]),
+    ("Delta AB", ["Delta SA"]),
+])
+def test_two_legal_forms_are_two_companies(typed, accounts):
+    o = org(accounts=[acct(f"001{i}", name) for i, name in enumerate(accounts)])
+    p = one(lead(Company=typed, Email="x@gmail.com"), o)
+    assert p.match_status == "ambiguous" and p.account_id is None
+
+
+@pytest.mark.parametrize("typed,account", [
+    ("Meterhouse GmbH", "Meterhouse"), ("Meterhouse Inc", "Meterhouse Incorporated")])
+def test_one_legal_form_is_still_a_sure_match(typed, account):
+    p = one(lead(Company=typed, Email="x@gmail.com"), org(accounts=[acct("001A", account)]))
+    assert p.match_status == "matched" and p.account_id == "001A"
+
+
+@pytest.mark.parametrize("site", ["https://www.facebook.com/%s", "gmail.com"])
+def test_a_shared_site_is_not_a_company_domain(site):
+    page = lambda name: site % name if "%s" in site else site
+    accounts = [acct("001ZED", "Zed Plumbing", page("zed"), owner=ANA),
+                acct("001BOB", "Bobs Bakery", page("bobsbakery"), owner=BEN)]
+    p = one(lead(Company="Bobs Bakery", Email="bob@gmail.com", Website=page("bobsbakery")),
+            org(accounts=accounts))
+    assert (p.account_id, p.match_method, p.new_owner_id) == ("001BOB", "fuzzy_name", BEN)
 
 
 @pytest.mark.parametrize("typed", ["Hive Metric", "HIVEMETRIC GmbH", "Hivemetric AG"])
@@ -415,6 +445,30 @@ def test_late_lead_waits_for_a_person_instead_of_going_back_to_the_same_rep():
     p = one(l)
     assert p.rule_fired == "sla_breach_requeued" and p.changes == {}
     assert one(l, reroute=True).new_owner_id == ROBI
+
+
+@pytest.mark.parametrize("rule", ["sla_breach_requeued", "ambiguous_match_to_queue"])
+def test_the_deadline_check_leaves_a_lead_a_person_handed_over(rule):
+    l = lead(OwnerId=BEN, Routing_Rule__c=rule,
+             Routing_SLA_Due__c=sf.format_sf_datetime(NOW - timedelta(hours=1)))
+    breach = sf.sla_breaches(org([l]), RULES, NOW)[0]
+    assert (breach.action, breach.changes) == ("with_rep", {})
+
+
+def test_a_lead_that_waited_past_its_deadline_gets_a_new_one_with_its_rep():
+    l = lead(OwnerId="00GRelay_EMEA", Routing_Rule__c="territory_queue",
+             Routing_SLA_Due__c=sf.format_sf_datetime(NOW - timedelta(hours=2)))
+    p = one(l)
+    assert p.new_owner_id == ROBI
+    l.update(p.changes)
+    assert sf.parse_sf_datetime(l["Routing_SLA_Due__c"]) > NOW
+    assert sf.sla_breaches(org([l]), RULES, NOW + timedelta(minutes=1)) == []
+
+
+def test_the_note_says_when_the_country_is_a_guess():
+    assert "territory is a guess" in one(lead(Country="Atlantis")).note
+    for country in ("UK", "GB", "Germany"):
+        assert "guess" not in one(lead(Country=country)).note
 
 
 def test_deadline_starts_when_consent_arrives_and_then_stays():

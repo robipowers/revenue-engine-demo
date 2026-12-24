@@ -45,6 +45,16 @@ def normalize_name(name: str) -> str:
     return " ".join(tokens)
 
 
+_SAME_FORM = {"incorporated": "inc", "corporation": "corp", "limited": "ltd"}
+
+
+def company_form(name: str) -> str:
+    """The legal form a name ends with: "Nova AG" -> "ag", "Nova" -> ""."""
+    words = re.sub(r"[^\w\s]", " ", name.lower()).split()
+    last = words[-1] if words else ""
+    return _SAME_FORM.get(last, last) if last in _LEGAL_SUFFIXES else ""
+
+
 def domain_of(value: str | None) -> str | None:
     """Bare host from a website or an email: 'https://www.X.com/a' -> 'x.com'."""
     if not value:
@@ -79,6 +89,11 @@ def score_names(query: str, names: list[str], auto: float = AUTO_MATCH_THRESHOLD
             query, names, scorer=fuzz.token_set_ratio, score_cutoff=cutoff, limit=None):
         whole = fuzz.token_sort_ratio(query, name)
         scores[i] = max(scores.get(i, 0), round(whole, 1), min(round(part, 1), auto - 1))
+    asked = set(query.split())
+    for i in scores:                 # one name is only part of the other: never sure
+        words = set(names[i].split())
+        if asked < words or words < asked:
+            scores[i] = min(scores[i], auto - 1)
     return scores
 
 
