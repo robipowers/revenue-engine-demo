@@ -4,15 +4,16 @@ Reads Leads, Accounts, Contacts, users and queues through the Salesforce CLI
 (`sf ... --json`). For each open Lead, in this order:
 
   consent   a lead from a consent region with no consent goes to a hold queue
-  dedupe    a lead whose email already belongs to a routed lead gets that owner
+  settled   a lead a rep already owns stays where it is
+  dedupe    a lead whose email already belongs to a rep's lead gets that rep
   match     existing Contact email -> exact domain -> fuzzy name (3 bands);
-            duplicate accounts are resolved by ordered tiebreakers;
-            two different companies tied on name are never guessed
+            duplicate accounts are resolved by ordered tiebreakers
+  doubtful  a match that is not sure is never guessed: a person decides
   owner     matched -> the account's owner, else an active owner up the
             parent chain; otherwise the territory queue
   assign    inside a queue: least-loaded member who is active, in working
             hours and under the open-lead cap; else the lead waits in the queue
-  sla       a due time, from how hot the lead is
+  sla       a due time in working hours, from how hot the lead is
 
 Default is a dry run. `--apply` writes OwnerId and the Routing_* fields.
 `--sla` lists leads past their due time (and with --apply, requeues them).
@@ -29,16 +30,13 @@ import json
 import os
 import subprocess
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-from rapidfuzz import fuzz, process
-
 from revenue_engine import audit, config
-from revenue_engine.matching import normalize_name
+from revenue_engine.matching import domain_of, normalize_name, score_names
 
 DEFAULT_ORG = os.environ.get("RELAY_SF_ORG", "robi-dev")
 QUEUE_PREFIX = "Relay_"
@@ -56,7 +54,7 @@ DEFAULT_RULES = {
     "tiebreakers": ["open_opportunity", "customer", "latest_activity", "oldest_account"],
     "customer_types": ["Customer - Direct", "Customer - Channel"],
     "hierarchy": {"mode": "matched_then_parent"},   # or "ultimate_parent"
-    "consent": {"regions": [], "hold_queue": "Relay_Consent_Hold"},
+    "consent": {"regions": ["EMEA"], "hold_queue": "Relay_Consent_Hold"},
     "round_robin": {"cap_open_leads": 25},
     "working_hours": {},
     "sla_minutes": {"hot": 15, "matched": 60, "default": 240},
@@ -108,8 +106,10 @@ def _quote(value) -> str:
     """One value for `sf data update record --values`."""
     if isinstance(value, bool):
         return "true" if value else "false"
-    text = str(value).replace("\\", "\\\\").replace("'", "\\'")
-    return f"'{text}'"
+    # The CLI has no escape character. Inside double quotes an apostrophe is safe
+    # ("Macy's"), so only a double quote in the text has to change.
+    text = str(value).replace('"', "'")
+    return f'"{text}"'
 
 
 class SalesforceClient:
@@ -130,20 +130,6 @@ class SalesforceClient:
 
 
 # --- small pure helpers -----------------------------------------------------
-
-def domain_of(value: str | None) -> str | None:
-    """Bare host from a website or an email: 'https://www.X.com/a' -> 'x.com'."""
-    if not value:
-        return None
-    text = value.strip().lower()
-    if "@" in text and "/" not in text:
-        text = text.rsplit("@", 1)[1]
-    else:
-        text = urlparse(text if "//" in text else f"//{text}").hostname or ""
-    if text.startswith("www."):
-        text = text[4:]
-    return text or None
-
 
 def lead_domain(lead: dict) -> str | None:
     """Company domain for a Lead: work-email domain first, then Website."""
@@ -180,6 +166,24 @@ def in_working_hours(territory: str, rules: dict, now: datetime) -> bool:
     return local.weekday() < 5 and hours["start"] <= local.hour < hours["end"]
 
 
+def due_time(territory: str, rules: dict, start: datetime, minutes: int) -> datetime:
+    """`minutes` after `start`, counting only the territory's working hours."""
+    hours = rules["working_hours"].get(territory)
+    left = timedelta(minutes=minutes)
+    if not hours or hours["start"] >= hours["end"]:
+        return start + left
+    clock = start.astimezone(ZoneInfo(hours["tz"]))
+    midnight = clock.replace(hour=0, minute=0, second=0, microsecond=0)
+    while True:
+        opens = max(clock, midnight + timedelta(hours=hours["start"]))
+        closes = midnight + timedelta(hours=hours["end"])
+        if midnight.weekday() < 5 and opens < closes:
+            if opens + left <= closes:
+                return opens + left
+            left -= closes - opens          # use up today, carry the rest over
+        midnight += timedelta(days=1)
+
+
 # --- org snapshot -----------------------------------------------------------
 
 @dataclass
@@ -192,6 +196,11 @@ class Org:
     open_opps: dict[str, int] = field(default_factory=dict)        # account id -> open opps
     contacts_by_email: dict[str, str] = field(default_factory=dict)     # email -> account id
     lead_load: dict[str, int] = field(default_factory=dict)        # owner id -> open leads
+
+    def reps(self) -> set[str]:
+        """Everyone who works a territory queue."""
+        queues = [self.queues.get(queue_name(t)) for t in config.TERRITORIES]
+        return {user for q in queues if q for user in self.queue_members.get(q["Id"], [])}
 
 
 class AccountIndex:
@@ -265,14 +274,11 @@ def match_lead(lead: dict, org: Org, index: AccountIndex, rules: dict) -> Match:
     if not query or not index.accounts:
         return Match("no_match")
     auto = rules["match"]["auto_threshold"]
-    hits = process.extract(
-        query, index.names, scorer=fuzz.token_set_ratio,
-        score_cutoff=rules["match"]["ambiguous_threshold"], limit=None,
-    )
-    if not hits:
+    scores = score_names(query, index.names, auto, rules["match"]["ambiguous_threshold"])
+    if not scores:
         return Match("no_match", "fuzzy_name")
     scored = sorted(
-        ((round(score, 1), index.accounts[i]) for _, score, i in hits),
+        ((score, index.accounts[i]) for i, score in scores.items()),
         key=lambda pair: (-pair[0], pair[1]["Id"]),
     )
     candidates = [{"account_id": a["Id"], "name": a["Name"], "score": s} for s, a in scored]
@@ -357,10 +363,21 @@ class Proposal:
     changes: dict = field(default_factory=dict)
     candidates: list[dict] = field(default_factory=list)
     duplicate_accounts: list[str] = field(default_factory=list)
+    error: str | None = None            # why the write to Salesforce failed
 
 
 FALLBACK_RULES = {"no_queue_configured", "account_owner_inactive_to_queue",
                   "fallback_territory_queue"}
+
+
+def is_settled(lead: dict, org: Org) -> bool:
+    """A rep owns this lead: the router gave it to them, or they work one of the queues.
+
+    Every new Lead has a user as its owner, often the one who takes leads in,
+    so a user as owner is not enough on its own.
+    """
+    owner = lead.get("OwnerId")
+    return is_user(owner) and (bool(lead.get("Routing_Rule__c")) or owner in org.reps())
 
 
 def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetime,
@@ -368,7 +385,7 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
     """Decide match, owner and SLA for one Lead. No I/O, no writes."""
     country = lead.get("Country") or ""
     territory = config.resolve_territory(country, lead.get("StateCode") or lead.get("State"))
-    territory_known = country == "United States" or country in config.COUNTRY_TO_TERRITORY
+    country_known = config.is_known_country(country)
     match = match_lead(lead, org, index, rules)
     account = match.account
     email = (lead.get("Email") or "").strip().lower()
@@ -390,25 +407,39 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
             account_id=account["Id"] if account else None,
             account_name=account["Name"] if account else None,
             territory=territory, rule_fired=rule,
-            fallback_used=rule in FALLBACK_RULES,
+            fallback_used=(rule in FALLBACK_RULES
+                           or (not country_known and rule != "already_routed")),
             new_owner_id=owner_id, new_owner_name=name,
             note="; ".join(notes)[:255], sla_due=sla_due, changes=changes,
             candidates=match.candidates, duplicate_accounts=match.duplicates,
         )
 
+    previous_rule = lead.get("Routing_Rule__c")
+    consent = rules["consent"]
+    no_consent = not lead.get("Consent_Given__c") and (
+        territory in consent["regions"]
+        # An unknown country could be in a consent region, so it needs consent too.
+        or (bool(consent["regions"]) and not country_known)
+    )
+
     # A lead a rep already owns is settled. Re-running must not shuffle owners.
-    if lead.get("Routing_Rule__c") and is_user(lead.get("OwnerId")) and not reroute:
-        state.email_owner.setdefault(email, (lead["OwnerId"], lead["Id"]))
+    # The one exception: a lead this router has never seen still needs consent.
+    if is_settled(lead, org) and not reroute and (previous_rule or not no_consent):
         notes[:] = ["settled: a rep already owns this lead"]
         return base("already_routed", lead["OwnerId"], {})
+
+    # Taken back from a rep after a missed deadline. Matching it again would hand it
+    # straight back to the same rep, so it waits in the queue for a person.
+    if previous_rule == "sla_breach_requeued" and not reroute:
+        notes.append("missed its deadline, a person decides")
+        return base("sla_breach_requeued", lead.get("OwnerId"), {})
 
     owner_id, rule = None, None
 
     # 1. Consent gate: nobody may work this lead yet.
-    consent = rules["consent"]
-    if territory in consent["regions"] and not lead.get("Consent_Given__c"):
+    if no_consent:
         hold = org.queues.get(consent["hold_queue"])
-        notes.append(f"no consent on record for {territory}")
+        notes.append(f"no consent on record for {territory if country_known else 'unknown country'}")
         if hold:
             owner_id, rule = hold["Id"], "consent_hold"
         else:
@@ -419,23 +450,28 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
         owner_id, rule = state.email_owner[email][0], "duplicate_lead_same_owner"
         notes.append(f"same email as lead {state.email_owner[email][1]}")
 
-    # 3. Matched account: its owner, or an active owner up the parent chain.
+    # 3. Doubtful match: a person decides, even when a rep is free to take it.
+    if rule is None and match.status == "ambiguous":
+        queue = org.queues.get(queue_name(territory))
+        owner_id = queue["Id"] if queue else None
+        rule = "ambiguous_match_to_queue" if queue else "no_queue_configured"
+        notes.append("a person decides")
+
+    # 4. Matched account: its owner, or an active owner up the parent chain.
     if rule is None and account:
         owner_id, rule = resolve_account_owner(account, org, index, rules)
         if owner_id is None:
             rule = None
             notes.append("account owner inactive")
 
-    # 4. Everything else: the territory queue, then a rep inside it.
+    # 5. Everything else: the territory queue, then a rep inside it.
     if rule is None:
         owner_id, rule, reason = pick_from_queue(territory, org, rules, now, state)
         notes.append(reason)
         if rule == "territory_queue":
-            if match.status == "ambiguous":
-                rule = "ambiguous_match_to_queue"
-            elif account:
+            if account:
                 rule = "account_owner_inactive_to_queue"
-            elif not territory_known:
+            elif not country_known:
                 rule = "fallback_territory_queue"
 
     if is_user(owner_id):
@@ -443,13 +479,19 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
         if email and rule != "consent_hold":
             state.email_owner.setdefault(email, (owner_id, lead["Id"]))
 
-    # 5. SLA due time, from how hot the lead is.
-    sla = rules["sla_minutes"]
-    hot = account and (index.has_open_opp(account) or index.is_customer(account))
-    minutes = sla["hot"] if hot else sla["matched"] if account else sla["default"]
-    created = parse_sf_datetime(lead.get("CreatedDate")) or now
-    due = created + timedelta(minutes=minutes)
-    sla_due = format_sf_datetime(due)
+    # 6. SLA due time, from how hot the lead is. It is set once and then kept.
+    # No clock runs while consent is missing. It starts when consent arrives.
+    due = parse_sf_datetime(lead.get("Routing_SLA_Due__c"))
+    if rule == "consent_hold":
+        due = None
+    elif due is None or previous_rule == "consent_hold":
+        sla = rules["sla_minutes"]
+        hot = account and (index.has_open_opp(account) or index.is_customer(account))
+        minutes = sla["hot"] if hot else sla["matched"] if account else sla["default"]
+        created = parse_sf_datetime(lead.get("CreatedDate")) or now
+        start = now if previous_rule == "consent_hold" else created
+        due = due_time(territory, rules, start, minutes)
+    sla_due = format_sf_datetime(due) if due else None
 
     note = "; ".join(notes)[:255]
     changes = {}
@@ -461,7 +503,7 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
         changes["OwnerId"] = owner_id
     if account and lead.get("Matched_Account__c") != account["Id"]:
         changes["Matched_Account__c"] = account["Id"]
-    if parse_sf_datetime(lead.get("Routing_SLA_Due__c")) != due.replace(microsecond=0):
+    if due and parse_sf_datetime(lead.get("Routing_SLA_Due__c")) != due.replace(microsecond=0):
         changes["Routing_SLA_Due__c"] = sla_due
     return base(rule, owner_id, changes, sla_due)
 
@@ -471,6 +513,12 @@ def route_leads(org: Org, rules: dict, now: datetime, reroute: bool = False) -> 
     index = AccountIndex(org, rules)
     state = RunState(load=dict(org.lead_load))
     leads = sorted(org.leads, key=lambda l: l.get("CreatedDate") or "")
+    # First note who already works with which person, so that an older lead still
+    # waiting in a queue goes to the same rep as a newer one.
+    for lead in leads:
+        email = (lead.get("Email") or "").strip().lower()
+        if email and not reroute and lead.get("OwnerId") in org.users and is_settled(lead, org):
+            state.email_owner.setdefault(email, (lead["OwnerId"], lead["Id"]))
     return [propose(lead, org, index, rules, now, state, reroute) for lead in leads]
 
 
@@ -482,6 +530,7 @@ class Breach:
     minutes_late: int
     action: str                 # requeue | in_queue
     changes: dict = field(default_factory=dict)
+    error: str | None = None    # why the write to Salesforce failed
 
 
 def sla_breaches(org: Org, rules: dict, now: datetime) -> list[Breach]:
@@ -515,12 +564,7 @@ LEAD_FIELDS = (
 )
 
 
-def load_org(client: SalesforceClient, lead_id: str | None = None) -> Org:
-    where = "IsConverted = false"
-    if lead_id:
-        if not lead_id.isalnum():
-            raise SalesforceError(f"not a Salesforce record id: {lead_id!r}")
-        where += f" AND Id = '{lead_id}'"
+def load_org(client: SalesforceClient) -> Org:
     q = client.query
     queues = q("SELECT Id, Name, DeveloperName FROM Group "
                f"WHERE Type = 'Queue' AND DeveloperName LIKE '{QUEUE_PREFIX}%'")
@@ -528,7 +572,7 @@ def load_org(client: SalesforceClient, lead_id: str | None = None) -> Org:
     for row in q("SELECT GroupId, UserOrGroupId FROM GroupMember WHERE Group.Type = 'Queue'"):
         members.setdefault(row["GroupId"], []).append(row["UserOrGroupId"])
     return Org(
-        leads=q(f"SELECT {LEAD_FIELDS} FROM Lead WHERE {where} ORDER BY CreatedDate"),
+        leads=q(f"SELECT {LEAD_FIELDS} FROM Lead WHERE IsConverted = false ORDER BY CreatedDate"),
         accounts=q("SELECT Id, Name, Website, OwnerId, Owner.Name, ParentId, Type, "
                    "LastActivityDate, CreatedDate FROM Account"),
         users={u["Id"]: u["Name"] for u in
@@ -547,15 +591,30 @@ def load_org(client: SalesforceClient, lead_id: str | None = None) -> Org:
     )
 
 
+def write_lead(client: SalesforceClient, lead_id: str, changes: dict) -> str | None:
+    """Write one Lead. Returns the error text, so one bad record cannot stop the batch."""
+    try:
+        client.update("Lead", lead_id, changes)
+    except SalesforceError as exc:
+        return str(exc)
+    return None
+
+
 def route_org(client: SalesforceClient, apply: bool = False, lead_id: str | None = None,
               runs_dir=None, now: datetime | None = None, rules: dict | None = None,
               reroute: bool = False) -> list[Proposal]:
     """Propose (and with apply=True, write) routing for open Leads in the org."""
+    if lead_id and not lead_id.isalnum():
+        raise SalesforceError(f"not a Salesforce record id: {lead_id!r}")
     rules = rules or load_rules()
     now = now or datetime.now(timezone.utc)
-    org = load_org(client, lead_id)
+    org = load_org(client)
     proposals = route_leads(org, rules, now, reroute)
-    for p in proposals:
+    if lead_id:
+        # All leads were routed first, so this one is still compared with the others.
+        # Salesforce ids come in 15 and 18 characters. The first 15 are the same.
+        proposals = [p for p in proposals if p.lead_id[:15] == lead_id[:15]]
+    for i, p in enumerate(proposals):
         audit.append(
             stage="sf_match", lead_id=p.lead_id,
             inputs={"lead": p.lead_name, "accounts_considered": len(org.accounts)},
@@ -573,12 +632,13 @@ def route_org(client: SalesforceClient, apply: bool = False, lead_id: str | None
         )
         if not apply:
             continue
-        if p.changes:
-            client.update("Lead", p.lead_id, p.changes)
+        error = write_lead(client, p.lead_id, p.changes) if p.changes else None
+        proposals[i] = replace(p, error=error)
         audit.append(
             stage="sf_write", lead_id=p.lead_id, inputs={"changes": p.changes},
-            decision={"written": bool(p.changes), "org": client.org},
-            rule_fired="lead_updated" if p.changes else "no_change", runs_dir=runs_dir,
+            decision={"written": bool(p.changes) and not error, "org": client.org, "error": error},
+            rule_fired=("write_failed" if error else "lead_updated" if p.changes else "no_change"),
+            runs_dir=runs_dir,
         )
     return proposals
 
@@ -588,15 +648,15 @@ def check_sla(client: SalesforceClient, apply: bool = False, runs_dir=None,
     rules = rules or load_rules()
     now = now or datetime.now(timezone.utc)
     breaches = sla_breaches(load_org(client), rules, now)
-    for b in breaches:
-        written = False
-        if apply and b.changes:
-            client.update("Lead", b.lead_id, b.changes)
-            written = True
+    for i, b in enumerate(breaches):
+        writing = apply and bool(b.changes)
+        error = write_lead(client, b.lead_id, b.changes) if writing else None
+        breaches[i] = replace(b, error=error)
         audit.append(
             stage="sf_sla", lead_id=b.lead_id,
             inputs={"owner_id": b.owner_id, "minutes_late": b.minutes_late},
-            decision={"action": b.action, "written": written, "changes": b.changes},
+            decision={"action": b.action, "written": writing and not error,
+                      "changes": b.changes, "error": error},
             rule_fired="sla_breach", runs_dir=runs_dir,
         )
     return breaches
@@ -654,8 +714,8 @@ def _print(proposals: list[Proposal], applied: bool) -> None:
         print(f"  note    {p.note}")
         if p.sla_due:
             print(f"  sla     due {p.sla_due}")
-        verb = "wrote" if applied else "would write"
-        print(f"  {verb:<7} {p.changes or 'nothing'}")
+        verb = "failed" if p.error else "wrote" if applied else "would write"
+        print(f"  {verb:<7} {p.error or p.changes or 'nothing'}")
     if not applied:
         print("\nDry run. Nothing was written. Re-run with --apply to write to the org.")
 
@@ -684,7 +744,10 @@ def main() -> None:
             elif not breaches:
                 print("No leads past their SLA.")
             for b in breaches if not args.json else []:
-                print(f"{b.lead_name}  [{b.lead_id}]  {b.minutes_late} min late  {b.action}")
+                print(f"{b.lead_name}  [{b.lead_id}]  {b.minutes_late} min late  "
+                      f"{'failed: ' + b.error if b.error else b.action}")
+            if any(b.error for b in breaches):
+                raise SystemExit(1)
             return
         proposals = route_org(client, apply=args.apply, lead_id=args.lead, reroute=args.reroute)
     except SalesforceError as exc:
@@ -693,6 +756,8 @@ def main() -> None:
         print(json.dumps([asdict(p) for p in proposals], indent=2))
     else:
         _print(proposals, applied=args.apply)
+    if any(p.error for p in proposals):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

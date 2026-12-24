@@ -1,6 +1,6 @@
 """Tests for the Salesforce adapter. No network: the sf CLI is faked."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -69,6 +69,7 @@ def one(l, o=None, rules=RULES, now=NOW, **kw):
     ("lena@hivemetric.com", "hivemetric.com"),
     ("", None),
     (None, None),
+    ("https://[oops", None),                          # mistyped website, not a crash
 ])
 def test_domain_of(raw, expected):
     assert sf.domain_of(raw) == expected
@@ -85,6 +86,10 @@ def test_match_records_agrees_with_policy_bands():
     assert matching.match_records(records, name="x", domain="HIVEMETRIC.com").method == "domain_exact"
     assert matching.match_records(records, name="Hine Metric Co").status == "ambiguous"
     assert matching.match_records([], name="Anything").status == "no_match"
+
+
+def test_a_missing_rules_file_still_holds_emea_leads():
+    assert sf.load_rules("/nonexistent")["consent"]["regions"] == ["EMEA"]
 
 
 def test_rules_file_overrides_defaults(tmp_path):
@@ -124,6 +129,45 @@ def test_two_different_companies_tied_are_never_guessed():
     assert p.match_status == "ambiguous" and p.account_id is None
     assert p.rule_fired == "ambiguous_match_to_queue" and p.new_owner_id == "00GRelay_APAC"
     assert "Hivemetric" in p.note and "Pinemetric" in p.note
+
+
+def test_doubtful_match_waits_for_a_person_even_when_reps_are_free():
+    o = org(queue_members={"00GRelay_AMER_East": [ANA, BEN]})
+    p = one(lead(Company="Hine Metric Co", Email="k@gmail.com", Country="United States",
+                 StateCode="NY"), o)
+    assert p.match_status == "ambiguous" and p.match_score == 85.7
+    assert p.rule_fired == "ambiguous_match_to_queue"
+    assert p.new_owner_id == "00GRelay_AMER_East" and "a person decides" in p.note
+
+
+@pytest.mark.parametrize("typed,account", [
+    ("Summit", "Summit Orthopedics"),
+    ("Delta", "Delta Dental"),
+    ("Pacific Capital", "Capital"),
+])
+def test_part_of_a_name_is_never_a_sure_match(typed, account):
+    p = one(lead(Company=typed, Email="x@gmail.com"), org(accounts=[acct("001A", account)]))
+    assert p.match_status == "ambiguous" and p.match_score == 89
+    assert p.account_id is None and account in p.note
+
+
+def test_the_whole_name_beats_an_account_that_is_only_part_of_it():
+    accounts = [acct("001A", "Delta"), acct("001B", "Delta Dental")]
+    p = one(lead(Company="Delta Dental", Email="x@gmail.com"), org(accounts=accounts))
+    assert p.match_status == "matched" and p.account_id == "001B"
+
+
+@pytest.mark.parametrize("typed", ["Hive Metric", "HIVEMETRIC GmbH", "Hivemetric AG"])
+def test_a_space_or_a_company_form_does_not_lose_the_match(typed):
+    p = one(lead(Company=typed, Email="x@gmail.com"))
+    assert p.match_status == "matched" and p.account_id == "001HIVE"
+
+
+def test_a_split_name_matches_whatever_the_word_order():
+    accounts = [acct("001M", "Meterhouse"), acct("001P", "Pinemetric")]
+    for typed, account_id in (("Meter House", "001M"), ("Pine Metric", "001P")):
+        p = one(lead(Company=typed, Email="x@gmail.com"), org(accounts=accounts))
+        assert p.match_status == "matched" and p.account_id == account_id
 
 
 def test_duplicate_accounts_on_one_domain_use_open_opportunity_tiebreak():
@@ -172,6 +216,20 @@ def test_unknown_country_uses_fallback_territory_and_says_so():
     assert p.rule_fired == "fallback_territory_queue" and p.fallback_used
 
 
+def test_unknown_country_is_flagged_when_a_rep_gets_the_lead():
+    o = org(queue_members={"00GRelay_AMER_West": [ANA]})
+    p = one(lead(Company="Zzyzx", Email=None, Country="Atlantis"), o)
+    assert p.new_owner_id == ANA and p.fallback_used
+
+
+@pytest.mark.parametrize("country", ["USA", "US", "United States of America"])
+def test_other_names_for_the_united_states_are_known(country):
+    p = one(lead(Company="Zzyzx", Email=None, Country=country, StateCode="NY",
+                 Consent_Given__c=False))
+    assert p.territory == "AMER-East" and not p.fallback_used
+    assert p.rule_fired == "territory_queue"
+
+
 # --- owner resolution ------------------------------------------------------
 
 def test_inactive_owner_climbs_to_parent_account_owner():
@@ -215,6 +273,13 @@ def test_emea_lead_without_consent_is_held():
     assert "no consent on record for EMEA" in p.note
 
 
+@pytest.mark.parametrize("country", ["Italy", "Poland", "Norway", "Switzerland", "Atlantis",
+                                     "", None])
+def test_no_consent_means_hold_in_all_of_europe_and_in_an_unknown_country(country):
+    p = one(lead(Consent_Given__c=False, Country=country))
+    assert p.rule_fired == "consent_hold" and p.new_owner_id == "00GRelay_Consent_Hold"
+
+
 def test_consent_rule_only_applies_to_configured_regions():
     p = one(lead(Consent_Given__c=False, Country="United States", StateCode="NY"))
     assert p.rule_fired == "account_owner"
@@ -230,6 +295,26 @@ def test_duplicate_lead_follows_the_first_leads_owner():
     assert by_id["00Q1"].rule_fired == "round_robin_least_loaded"
     assert by_id["00Q2"].rule_fired == "duplicate_lead_same_owner"
     assert by_id["00Q2"].new_owner_id == by_id["00Q1"].new_owner_id
+
+
+def test_leads_without_an_email_are_not_the_same_person():
+    old = lead(Id="00Q1", Email=None, Company="Zzyzx", OwnerId=ANA,
+               Routing_Rule__c="round_robin_least_loaded")
+    new = lead(Id="00Q2", Email=None, Website="hivemetric.com")
+    p = sf.route_leads(org([old, new]), RULES, NOW)[1]
+    assert p.rule_fired == "account_owner" and p.new_owner_id == ROBI
+
+
+def test_older_waiting_lead_follows_the_rep_who_has_the_newer_one():
+    older = lead(Id="00Q1", Company="Zzyzx", Email="sam@zzyzx.aero", OwnerId="00GRelay_EMEA",
+                 Routing_Rule__c="territory_queue", CreatedDate="2026-11-16T09:00:00.000+0000")
+    newer = lead(Id="00Q2", Company="Zzyzx", Email="sam@zzyzx.aero", OwnerId=BEN,
+                 Routing_Rule__c="round_robin_least_loaded")
+    o = org([older, newer], queue_members={"00GRelay_EMEA": [ANA, BEN]}, lead_load={BEN: 5})
+    p = sf.route_leads(o, RULES, NOW)[0]
+    assert p.rule_fired == "duplicate_lead_same_owner" and p.new_owner_id == BEN
+    newer["OwnerId"] = GONE                           # but never a rep who has left
+    assert sf.route_leads(o, RULES, NOW)[0].new_owner_id == ANA
 
 
 # --- round robin -----------------------------------------------------------
@@ -282,6 +367,19 @@ def test_lead_a_rep_already_owns_is_not_reshuffled():
     assert one(settled, reroute=True).rule_fired == "account_owner"
 
 
+def test_first_run_leaves_a_working_reps_lead_alone():
+    o = org(queue_members={"00GRelay_EMEA": [ANA, BEN]}, lead_load={BEN: 9})
+    p = one(lead(OwnerId=BEN, Status="Working - Contacted"), o)
+    assert p.rule_fired == "already_routed" and p.changes == {}
+    # Robi takes leads in and works no queue, so his new lead is still routed.
+    assert one(unmatched(1, OwnerId=ROBI), o).new_owner_id == ANA
+
+
+def test_a_reps_own_lead_still_needs_consent_the_first_time():
+    o = org(queue_members={"00GRelay_EMEA": [BEN]})
+    assert one(lead(OwnerId=BEN, Consent_Given__c=False), o).rule_fired == "consent_hold"
+
+
 def test_second_pass_proposes_no_changes():
     l = unmatched(1)
     first = one(l)
@@ -312,13 +410,51 @@ def test_sla_breach_requeues_a_reps_lead_and_reports_queue_leads():
     assert breaches["00Q2"].action == "in_queue" and breaches["00Q2"].changes == {}
 
 
+def test_late_lead_waits_for_a_person_instead_of_going_back_to_the_same_rep():
+    l = lead(OwnerId="00GRelay_EMEA", Routing_Rule__c="sla_breach_requeued")
+    p = one(l)
+    assert p.rule_fired == "sla_breach_requeued" and p.changes == {}
+    assert one(l, reroute=True).new_owner_id == ROBI
+
+
+def test_deadline_starts_when_consent_arrives_and_then_stays():
+    held = lead(Consent_Given__c=False, CreatedDate="2026-11-13T10:00:00.000+0000")
+    held.update(one(held).changes)
+    assert held["Routing_SLA_Due__c"] is None         # nobody may work it, so no clock runs
+    held["Consent_Given__c"] = True
+    p = one(held)
+    assert p.sla_due == "2026-11-16T16:00:00.000Z"    # now + 60 minutes, not Friday
+    held.update(p.changes, OwnerId="00GRelay_EMEA")
+    assert one(held, now=NOW + timedelta(minutes=5)).sla_due == p.sla_due
+
+
+@pytest.mark.parametrize("start,due", [
+    ("2026-11-16T14:00", "2026-11-16T15:00"),         # Monday afternoon: one hour later
+    ("2026-11-16T17:30", "2026-11-17T08:30"),         # 30 minutes today, 30 tomorrow
+    ("2026-11-16T23:00", "2026-11-17T09:00"),         # at night: from opening time
+    ("2026-11-20T17:30", "2026-11-23T08:30"),         # over the weekend
+])
+def test_the_deadline_clock_only_runs_in_working_hours(start, due):
+    at = datetime.fromisoformat(start).replace(tzinfo=timezone.utc)   # London is on UTC here
+    assert sf.due_time("EMEA", RULES, at, 60) == datetime.fromisoformat(due).replace(
+        tzinfo=timezone.utc)
+
+
+def test_lead_from_last_night_is_not_late_when_a_rep_gets_it():
+    morning = datetime(2026, 11, 17, 8, 5, tzinfo=timezone.utc)
+    l = unmatched(1, CreatedDate="2026-11-16T23:00:00.000+0000")
+    l.update(one(l, org(queue_members={"00GRelay_EMEA": [ANA]}), now=morning).changes)
+    assert l["OwnerId"] == ANA
+    assert sf.sla_breaches(org([l]), RULES, morning + timedelta(minutes=1)) == []
+
+
 # --- org I/O ---------------------------------------------------------------
 
 class FakeClient:
     org = "fake-org"
 
-    def __init__(self, leads):
-        self.leads, self.updates = leads, []
+    def __init__(self, leads, fail_on=()):
+        self.leads, self.updates, self.fail_on = leads, [], fail_on
 
     def query(self, soql):
         if "COUNT(Id)" in soql:
@@ -336,6 +472,8 @@ class FakeClient:
         raise AssertionError(soql)
 
     def update(self, sobject, record_id, values):
+        if record_id in self.fail_on:
+            raise sf.SalesforceError("validation rule")
         self.updates.append((sobject, record_id, values))
 
 
@@ -376,12 +514,35 @@ def test_client_builds_update_command_with_quoted_values():
     args = calls[0]
     assert args[:3] == ["data", "update", "record"]
     assert args[args.index("--values") + 1] == (
-        "OwnerId='00G1' Routing_Note__c='o\\'brien; x' Consent_Given__c=true")
+        'OwnerId="00G1" Routing_Note__c="o\'brien; x" Consent_Given__c=true')
+    client.update("Lead", "00Q1", {"Routing_Note__c": 'the "old" Macy\'s'})
+    assert calls[1][-1] == "Routing_Note__c=\"the 'old' Macy's\""
 
 
-def test_load_org_rejects_a_bad_lead_id():
+def test_route_org_rejects_a_bad_lead_id():
     with pytest.raises(sf.SalesforceError):
-        sf.load_org(FakeClient([]), lead_id="x' OR Name != '")
+        sf.route_org(FakeClient([]), lead_id="x' OR Name != '")
+
+
+def test_single_lead_run_still_sees_the_other_leads(tmp_path):
+    first = lead(Id="00Q000000000001AAA", Company="Zzyzx", Email="sam@zzyzx.aero", OwnerId=ROBI,
+                 Routing_Rule__c="round_robin_least_loaded")
+    again = lead(Id="00Q000000000002AAA", Company="Zzyzx", Email="sam@zzyzx.aero", OwnerId=ANA)
+    client = FakeClient([first, again])
+    for lead_id in ("00Q000000000002AAA", "00Q000000000002"):         # 18 or 15 characters
+        p, = sf.route_org(client, lead_id=lead_id, runs_dir=tmp_path, now=NOW, rules=RULES)
+        assert p.rule_fired == "duplicate_lead_same_owner" and p.new_owner_id == ROBI
+
+
+def test_one_failed_write_is_logged_and_does_not_stop_the_rest(tmp_path, capsys):
+    client = FakeClient([lead(Id="00Q1"), lead(Id="00Q2")], fail_on={"00Q1"})
+    proposals = sf.route_org(client, apply=True, runs_dir=tmp_path, now=NOW, rules=RULES)
+    assert [u[1] for u in client.updates] == ["00Q2"]
+    writes = [r for r in audit.read_tail(10, runs_dir=tmp_path) if r["stage"] == "sf_write"]
+    assert [r["rule_fired"] for r in writes] == ["write_failed", "lead_updated"]
+    assert writes[0]["decision"]["written"] is False
+    sf._print(proposals, applied=True)
+    assert "failed  validation rule" in capsys.readouterr().out
 
 
 def test_missing_cli_raises_clear_error(monkeypatch):
