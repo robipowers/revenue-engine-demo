@@ -108,8 +108,7 @@ def route_lead(
 
     if territory is None:
         territory = config.resolve_territory(country, state)
-        known = country == "United States" or country in config.COUNTRY_TO_TERRITORY
-        fallback_used = not known
+        fallback_used = not config.is_known_country(country)
     else:
         fallback_used = False
     rule_fired = "fallback_territory" if fallback_used else "territory_map"

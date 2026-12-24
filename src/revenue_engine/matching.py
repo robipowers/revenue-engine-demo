@@ -2,22 +2,28 @@
 
 Policy: score >= 90 auto-match; 70-89 ambiguous (candidates go to the U4
 judgment step); < 70 no-match (new-account path). Deterministic — no LLM here.
+A name that is only part of the other one ("Delta" and "Delta Dental") never
+reaches 90, so it is always ambiguous.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from urllib.parse import urlparse
 
-from rapidfuzz import fuzz
+from rapidfuzz import fuzz, process
 
-from revenue_engine.warehouse import get_account_by_domain, search_accounts_by_name
+from revenue_engine.warehouse import search_accounts_by_name
 
 AUTO_MATCH_THRESHOLD = 90.0
 AMBIGUOUS_THRESHOLD = 70.0
 
 # Legal suffixes only — brand words like "Labs" or "Systems" stay.
-_LEGAL_SUFFIXES = {"inc", "llc", "ltd", "corp", "corporation", "incorporated", "limited", "co"}
+_LEGAL_SUFFIXES = {
+    "inc", "llc", "ltd", "corp", "corporation", "incorporated", "limited", "co",
+    "plc", "pty", "gmbh", "ag", "kg", "ab", "bv", "nv", "sa", "sarl", "srl",
+}
 
 
 @dataclass(frozen=True)
@@ -39,19 +45,51 @@ def normalize_name(name: str) -> str:
     return " ".join(tokens)
 
 
+def domain_of(value: str | None) -> str | None:
+    """Bare host from a website or an email: 'https://www.X.com/a' -> 'x.com'."""
+    if not value:
+        return None
+    text = value.strip().lower()
+    if "@" in text and "/" not in text:
+        text = text.rsplit("@", 1)[1]
+    else:
+        try:
+            text = urlparse(text if "//" in text else f"//{text}").hostname or ""
+        except ValueError:      # a mistyped website such as "https://[oops"
+            return None
+    if text.startswith("www."):
+        text = text[4:]
+    return text or None
+
+
+def score_names(query: str, names: list[str], auto: float = AUTO_MATCH_THRESHOLD,
+                cutoff: float = 0) -> dict[int, float]:
+    """Score every name against the query: {position in names: score}.
+
+    ratio             letter by letter, so "Meter House" still finds "Meterhouse"
+    token_set_ratio   only some of the words. "Delta" gets 100 against "Delta
+                      Dental", so this one is held just under the auto threshold.
+    token_sort_ratio  all the words, in any order
+    """
+    scores = {}
+    for _, letters, i in process.extract(
+            query, names, scorer=fuzz.ratio, score_cutoff=cutoff, limit=None):
+        scores[i] = round(letters, 1)
+    for name, part, i in process.extract(
+            query, names, scorer=fuzz.token_set_ratio, score_cutoff=cutoff, limit=None):
+        whole = fuzz.token_sort_ratio(query, name)
+        scores[i] = max(scores.get(i, 0), round(whole, 1), min(round(part, 1), auto - 1))
+    return scores
+
+
 def match_records(
     accounts: list[dict], name: str | None = None, domain: str | None = None
 ) -> MatchResult:
-    """Same policy as match_account, over an in-memory account list.
-
-    Each account is {"id", "name", "domain"}. Used when the accounts come
-    from somewhere other than the warehouse (the Salesforce adapter). The
-    ids are opaque here, so ties sort on str(id).
-    """
-    if domain:
-        wanted = domain.strip().lower()
+    """The matching policy over a list of accounts: {"id", "name", "domain"}."""
+    wanted = domain_of(domain)
+    if wanted:
         for acct in accounts:
-            if (acct.get("domain") or "").strip().lower() == wanted:
+            if domain_of(acct.get("domain")) == wanted:
                 return MatchResult(
                     status="matched",
                     account_id=acct["id"],
@@ -63,16 +101,12 @@ def match_records(
     if not name or not accounts:
         return MatchResult(status="no_match")
 
-    query = normalize_name(name)
+    scores = score_names(normalize_name(name), [normalize_name(a["name"]) for a in accounts])
     scored = [
-        {
-            "account_id": acct["id"],
-            "name": acct["name"],
-            "score": round(fuzz.token_set_ratio(query, normalize_name(acct["name"])), 1),
-        }
-        for acct in accounts
+        {"account_id": acct["id"], "name": acct["name"], "score": scores[i]}
+        for i, acct in enumerate(accounts)
     ]
-    scored.sort(key=lambda c: (-c["score"], str(c["account_id"])))
+    scored.sort(key=lambda c: (-c["score"], c["account_id"]))
     best = scored[0]
 
     if best["score"] >= AUTO_MATCH_THRESHOLD:
@@ -93,49 +127,4 @@ def match_records(
 
 def match_account(con, name: str | None = None, domain: str | None = None) -> MatchResult:
     """Match a lead to a warehouse account by domain (exact) or name (fuzzy)."""
-    if domain:
-        account = get_account_by_domain(con, domain)
-        if account:
-            return MatchResult(
-                status="matched",
-                account_id=account["id"],
-                account_name=account["name"],
-                score=100.0,
-                method="domain_exact",
-            )
-
-    if not name:
-        return MatchResult(status="no_match")
-
-    query = normalize_name(name)
-    scored = [
-        {
-            "account_id": acct["id"],
-            "name": acct["name"],
-            "score": round(fuzz.token_set_ratio(query, normalize_name(acct["name"])), 1),
-        }
-        for acct in search_accounts_by_name(con)
-    ]
-    if not scored:
-        # Empty accounts table: nothing to match against — new-account path.
-        return MatchResult(status="no_match")
-    scored.sort(key=lambda c: (-c["score"], c["account_id"]))
-    best = scored[0]
-
-    if best["score"] >= AUTO_MATCH_THRESHOLD:
-        return MatchResult(
-            status="matched",
-            account_id=best["account_id"],
-            account_name=best["name"],
-            score=best["score"],
-            method="fuzzy_name",
-        )
-    candidates = [c for c in scored if c["score"] >= AMBIGUOUS_THRESHOLD]
-    if candidates:
-        return MatchResult(
-            status="ambiguous",
-            score=best["score"],
-            method="fuzzy_name",
-            candidates=candidates,
-        )
-    return MatchResult(status="no_match", score=best["score"], method="fuzzy_name")
+    return match_records(search_accounts_by_name(con), name=name, domain=domain)

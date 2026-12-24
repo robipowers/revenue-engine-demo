@@ -456,14 +456,8 @@ def _rows_as_dicts(cursor) -> list[dict]:
     return [dict(zip(cols, row)) for row in cursor.fetchall()]
 
 
-def get_account_by_domain(con, domain: str) -> dict | None:
-    cur = con.execute("SELECT * FROM accounts WHERE lower(domain) = lower(?)", [domain])
-    rows = _rows_as_dicts(cur)
-    return rows[0] if rows else None
-
-
 def search_accounts_by_name(con) -> list[dict]:
-    """All account ids + names, for fuzzy matching upstream."""
+    """Every account's id, name and domain, for the matcher."""
     cur = con.execute("SELECT id, name, domain FROM accounts ORDER BY id")
     return _rows_as_dicts(cur)
 

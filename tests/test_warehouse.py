@@ -157,13 +157,7 @@ def test_query_helpers(con):
     assert len(accounts) >= 30
     sample_id, sample_name = accounts[0]["id"], accounts[0]["name"]
 
-    domain = con.execute(
-        "SELECT domain FROM accounts WHERE id = ?", [sample_id]
-    ).fetchone()[0]
-    by_domain = warehouse.get_account_by_domain(con, domain)
-    assert by_domain is not None
-    assert by_domain["id"] == sample_id
-    assert warehouse.get_account_by_domain(con, "no-such-domain.example") is None
+    assert accounts[0]["domain"]
 
     context = warehouse.get_account_context(con, sample_id)
     assert context["account"]["name"] == sample_name

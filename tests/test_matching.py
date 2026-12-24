@@ -83,6 +83,28 @@ def test_empty_accounts_table_returns_no_match(tmp_path):
         empty_con.close()
 
 
+@pytest.mark.parametrize("domain", [
+    "www.meterhouse.io", "https://meterhouse.io/pricing", " MeterHouse.IO ",
+])
+def test_domain_matches_in_the_forms_people_type(con, domain):
+    assert matching.match_account(con, domain=domain).account_name == "Meterhouse"
+
+
+def test_part_of_a_name_is_ambiguous_not_matched(con):
+    result = matching.match_account(con, name="Meterhouse Capital Partners")
+    assert result.status == "ambiguous"
+    assert result.candidates[0]["name"] == "Meterhouse"
+    assert result.score < matching.AUTO_MATCH_THRESHOLD
+
+
+@pytest.mark.parametrize("typed,account", [
+    ("Meter House", "Meterhouse"), ("Pine Metric", "Pinemetric"), ("Meterhouse GmbH", "Meterhouse"),
+])
+def test_a_space_or_a_company_form_does_not_lose_the_match(con, typed, account):
+    result = matching.match_account(con, name=typed)
+    assert result.status == "matched" and result.account_name == account
+
+
 def test_unknown_domain_falls_through_to_fuzzy(con):
     result = matching.match_account(con, name="Ledgerlyne Inc.", domain="ledgerlyne.example")
     assert result.status == "matched"

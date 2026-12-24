@@ -228,3 +228,20 @@ def test_state_save_is_atomic_no_temp_left_behind(tmp_path):
     assert not list(tmp_path.glob("*.tmp")), "atomic save must not leave temp files"
     state = json.loads((tmp_path / "routing_state.json").read_text())
     assert all(isinstance(v, int) and v >= 0 for v in state.values())
+
+
+# ---------------------------------------------------------------------------
+# Territory: the ways people write a country and a state
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("state", ["NJ", "nj", " NJ ", "New Jersey", "new jersey"])
+def test_a_state_routes_the_same_as_a_code_or_a_full_name(state):
+    assert config.resolve_territory("United States", state) == "AMER-East"
+
+
+@pytest.mark.parametrize("country,known", [
+    ("United States", True), ("USA", True), ("us", True), ("United States of America", True),
+    ("Italy", True), ("Japan", True), ("Atlantis", False), ("", False), (None, False),
+])
+def test_known_and_unknown_countries(country, known):
+    assert config.is_known_country(country) is known
