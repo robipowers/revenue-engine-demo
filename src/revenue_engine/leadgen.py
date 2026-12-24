@@ -1,6 +1,6 @@
 """Deterministic generator for a book of inbound demo leads.
 
-The three hand-authored leads (L-1001..L-1003) are the sample leads: one
+The three hand-authored leads (L-1001..L-1003) are written by hand: one
 clean domain match that routes around a rep on vacation, one messy name that
 goes ambiguous and falls through to the tie-break, one that matches nothing and
 escalates. They are teaching examples and this module never touches them.
@@ -352,7 +352,7 @@ def main() -> None:
     parser.add_argument("--run", action="store_true",
                         help="route every generated lead through the real pipeline")
     parser.add_argument("--clean", action="store_true",
-                        help="delete generated leads, keeping the hand-authored beats")
+                        help="delete generated leads, keeping the three hand-written leads")
     parser.add_argument("--reset-demo", action="store_true",
                         help="archive run state and reseed a clean demo history")
     args = parser.parse_args()
@@ -365,7 +365,7 @@ def main() -> None:
         removed = list(INBOUND_DIR.glob(f"{GENERATED_PREFIX}*.json"))
         for path in removed:
             path.unlink()
-        print(f"removed {len(removed)} generated leads; {len(RESERVED_STEMS)} beats kept")
+        print(f"removed {len(removed)} generated leads; {len(RESERVED_STEMS)} hand-written leads kept")
         return
 
     if args.generate:

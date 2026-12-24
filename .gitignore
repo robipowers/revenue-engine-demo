@@ -11,3 +11,4 @@ runs/_dev_archive/
 # Salesforce CLI local state
 .sf/
 .sfdx/
+*.egg-info/
