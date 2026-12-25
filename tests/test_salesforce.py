@@ -10,6 +10,7 @@ ROBI, ANA, BEN, GONE = "005ROBI", "005ANA", "005BEN", "005GONE"
 # Monday 2026-11-16 15:00 UTC: inside working hours for AMER and EMEA, outside for APAC.
 NOW = datetime(2026, 11, 16, 15, 0, tzinfo=timezone.utc)
 CREATED = "2026-11-16T14:00:00.000+0000"
+FRESH = datetime(2026, 11, 16, 14, 5, tzinfo=timezone.utc)      # five minutes after CREATED
 
 RULES = sf.load_rules("/nonexistent")
 RULES["consent"]["regions"] = ["EMEA"]
@@ -163,6 +164,10 @@ def test_the_whole_name_beats_an_account_that_is_only_part_of_it():
 @pytest.mark.parametrize("typed,accounts", [
     ("Meterhouse GmbH", ["Meterhouse Inc", "Meterhouse GmbH"]),
     ("Delta AB", ["Delta SA"]),
+    ("Meterhouse GmbH & Co. KG", ["Meterhouse GmbH", "Meterhouse GmbH & Co. KG"]),
+    ("Meterhouse KG", ["Meterhouse GmbH & Co. KG"]),
+    ("Nova", ["Nova", "Nova AG", "Nova Inc"]),
+    ("Smith & Co", ["Smith LLC"]), ("Smith & Co", ["Smith LLC", "Smith & Co"]),
 ])
 def test_two_legal_forms_are_two_companies(typed, accounts):
     o = org(accounts=[acct(f"001{i}", name) for i, name in enumerate(accounts)])
@@ -170,14 +175,29 @@ def test_two_legal_forms_are_two_companies(typed, accounts):
     assert p.match_status == "ambiguous" and p.account_id is None
 
 
+@pytest.mark.parametrize("typed", ["Meterhouse GmbH", "Meterhouse", "Meterhouse Energy Inc"])
+def test_two_legal_forms_on_one_website_wait_for_a_person(typed):
+    accounts = [acct("001INC", "Meterhouse Inc", "meterhouse.com", owner=ANA),
+                acct("001GMB", "Meterhouse GmbH", "meterhouse.com", owner=BEN)]
+    p = one(lead(Company=typed, Email="a@meterhouse.com"), org(accounts=accounts))
+    assert p.match_status == "ambiguous" and p.account_id is None
+    assert "Meterhouse Inc" in p.note and "Meterhouse GmbH" in p.note
+
+
 @pytest.mark.parametrize("typed,account", [
-    ("Meterhouse GmbH", "Meterhouse"), ("Meterhouse Inc", "Meterhouse Incorporated")])
+    ("Meterhouse GmbH", "Meterhouse"), ("Meterhouse Inc", "Meterhouse Incorporated"),
+    ("Meterhouse Pty Ltd", "Meterhouse Ltd"), ("Meterhouse Co., Ltd.", "Meterhouse Ltd"),
+    ("Meterhouse & Co", "Meterhouse"), ("Meterhouse B.V.", "Meterhouse BV"),
+    ("Meterhouse LLP", "Meterhouse"), ("Meterhouse Oy", "Meterhouse"), ("Meterhouse ApS", "Meterhouse"),
+    ("H. P. Inc", "H.P. Inc"), ("SAS", "SAS"), ("A.B.", "AB")])
 def test_one_legal_form_is_still_a_sure_match(typed, account):
     p = one(lead(Company=typed, Email="x@gmail.com"), org(accounts=[acct("001A", account)]))
     assert p.match_status == "matched" and p.account_id == "001A"
 
 
-@pytest.mark.parametrize("site", ["https://www.facebook.com/%s", "gmail.com"])
+@pytest.mark.parametrize("site", ["https://www.facebook.com/%s", "https://m.facebook.com/%s",
+                                  "uk.linkedin.com/company/%s", "yelp.com/biz/%s", "fb.com/%s",
+                                  "tiktok.com/@%s", "gmail.com"])
 def test_a_shared_site_is_not_a_company_domain(site):
     page = lambda name: site % name if "%s" in site else site
     accounts = [acct("001ZED", "Zed Plumbing", page("zed"), owner=ANA),
@@ -289,7 +309,7 @@ def test_parent_cycle_does_not_loop_forever():
 
 def test_customer_account_is_labelled_and_gets_hot_sla():
     accounts = [acct("001HIVE", "Hivemetric", "hivemetric.com", Type="Customer - Direct")]
-    p = one(lead(), org(accounts=accounts))
+    p = one(lead(), org(accounts=accounts), now=FRESH)
     assert p.rule_fired == "customer_account_owner"
     assert p.sla_due == "2026-11-16T14:15:00.000Z"    # created 14:00 + 15 min
 
@@ -420,15 +440,99 @@ def test_second_pass_proposes_no_changes():
 # --- SLA -------------------------------------------------------------------
 
 def test_sla_due_depends_on_how_hot_the_lead_is():
-    assert one(unmatched(1)).sla_due == "2026-11-16T18:00:00.000Z"       # default 240
-    assert one(lead()).sla_due == "2026-11-16T15:00:00.000Z"             # matched 60
-    assert one(lead(), org(open_opps={"001HIVE": 1})).sla_due == "2026-11-16T14:15:00.000Z"
+    assert one(unmatched(1), now=FRESH).sla_due == "2026-11-16T18:00:00.000Z"       # default 240
+    assert one(lead(), now=FRESH).sla_due == "2026-11-16T15:00:00.000Z"             # matched 60
+    hot = org(open_opps={"001HIVE": 1})
+    assert one(lead(), hot, now=FRESH).sla_due == "2026-11-16T14:15:00.000Z"
+
+
+def test_an_old_lead_seen_for_the_first_time_is_not_handed_over_late():
+    old = lead(CreatedDate="2026-11-12T10:00:00.000+0000")
+    p = one(old)
+    assert p.new_owner_id == ROBI and p.sla_due == "2026-11-16T16:00:00.000Z"       # now + 60
+    old.update(p.changes)
+    assert sf.sla_breaches(org([old]), RULES, NOW + timedelta(minutes=1)) == []
+
+
+def test_a_lead_that_stays_in_a_queue_stays_late():
+    o = org(accounts=[], users={ROBI: "Robi Powers"})
+    l = lead(CreatedDate="2026-11-12T10:00:00.000+0000")
+    l.update(one(l, o).changes)
+    due = l["Routing_SLA_Due__c"]
+    assert l["OwnerId"].startswith("00G") and sf.parse_sf_datetime(due) < NOW
+    for hours in (1, 24, 48):
+        assert one(l, o, now=NOW + timedelta(hours=hours)).changes == {}
+    assert l["Routing_SLA_Due__c"] == due
+
+
+def test_reroute_to_a_different_rep_starts_the_clock_again():
+    late = sf.format_sf_datetime(NOW - timedelta(hours=2))
+    moved = one(lead(OwnerId=BEN, Routing_Rule__c="account_owner", Routing_SLA_Due__c=late),
+                reroute=True)
+    assert moved.new_owner_id == ROBI and moved.sla_due == "2026-11-16T16:00:00.000Z"
+    stayed = one(lead(OwnerId=ROBI, Routing_Rule__c="account_owner", Routing_SLA_Due__c=late),
+                 reroute=True)
+    assert "Routing_SLA_Due__c" not in stayed.changes
+
+
+def test_a_lead_without_consent_goes_to_the_hold_queue_once_it_exists():
+    members = {"00GRelay_EMEA": [ANA]}
+    l = lead(OwnerId=ANA, Routing_Rule__c="no_queue_configured", Consent_Given__c=False)
+    p = one(l, org(queue_members=members))
+    assert (p.rule_fired, p.new_owner_id) == ("consent_hold", "00GRelay_Consent_Hold")
+
+
+def test_a_held_lead_that_a_rep_took_is_still_reported_late():
+    late = sf.format_sf_datetime(NOW - timedelta(hours=2))
+    l = lead(OwnerId=ANA, Routing_Rule__c="consent_hold", Routing_SLA_Due__c=late)
+    assert [b.action for b in sf.sla_breaches(org([l]), RULES, NOW)] == ["with_rep"]
+
+
+def test_a_lead_nobody_could_take_moves_once_the_queue_exists():
+    missing = {k: v for k, v in queues().items() if k != "Relay_EMEA"}
+    l = lead(Company="Unknown", Email="x@gmail.com")
+    l.update(one(l, org(queues=missing)).changes)
+    assert l["Routing_Rule__c"] == "no_queue_configured" and l["OwnerId"] == ROBI
+    assert one(l).new_owner_id == "00GRelay_EMEA"
+
+
+@pytest.mark.parametrize("rule", ["account_owner", "customer_account_owner", "parent_account_owner",
+                                  "ultimate_parent_owner", "round_robin_least_loaded",
+                                  "duplicate_lead_same_owner"])
+def test_every_lead_the_router_gave_out_can_be_taken_back(rule):
+    late = sf.format_sf_datetime(NOW - timedelta(hours=2))
+    l = lead(OwnerId=ANA, Routing_Rule__c=rule, Routing_SLA_Due__c=late)
+    assert [b.action for b in sf.sla_breaches(org([l]), RULES, NOW)] == ["requeue"]
+
+
+def test_the_deadline_check_leaves_out_a_lead_without_consent():
+    late = sf.format_sf_datetime(NOW - timedelta(hours=2))
+    held = lead(OwnerId="00GRelay_Consent_Hold", Routing_Rule__c="consent_hold",
+                Consent_Given__c=False, Routing_SLA_Due__c=late)
+    assert sf.sla_breaches(org([held]), RULES, NOW) == []
+    held["Consent_Given__c"] = True             # ticked, and not routed again yet
+    assert sf.sla_breaches(org([held]), RULES, NOW) == []
+    withdrawn = lead(OwnerId=ANA, Routing_Rule__c="account_owner",
+                     Consent_Given__c=False, Routing_SLA_Due__c=late)
+    assert sf.sla_breaches(org([withdrawn]), RULES, NOW) == []
+    withdrawn["Consent_Given__c"] = True        # back again: the old due time still counts
+    assert [b.action for b in sf.sla_breaches(org([withdrawn]), RULES, NOW)] == ["requeue"]
+    no_hold = {k: v for k, v in queues().items() if k != "Relay_Consent_Hold"}
+    p = one(lead(Consent_Given__c=False), org(queues=no_hold))
+    assert p.rule_fired == "no_queue_configured" and p.sla_due is None
+
+
+def test_a_rep_who_already_holds_the_lead_gets_a_fresh_clock_too():
+    l = lead(OwnerId=ROBI, Routing_Rule__c="no_queue_configured",
+             Routing_SLA_Due__c=sf.format_sf_datetime(NOW - timedelta(hours=2)))
+    p = one(l)
+    assert p.new_owner_id == ROBI and p.sla_due == "2026-11-16T16:00:00.000Z"
 
 
 def test_sla_breach_requeues_a_reps_lead_and_reports_queue_leads():
     late = "2026-11-16T14:00:00.000+0000"
     o = org([
-        lead(Id="00Q1", OwnerId=ANA, Routing_SLA_Due__c=late),
+        lead(Id="00Q1", OwnerId=ANA, Routing_SLA_Due__c=late, Routing_Rule__c="account_owner"),
         lead(Id="00Q2", OwnerId="00GRelay_EMEA", Routing_SLA_Due__c=late),
         lead(Id="00Q3", OwnerId=ANA, Routing_SLA_Due__c=late, Status="Working - Contacted"),
         lead(Id="00Q4", OwnerId=ANA, Routing_SLA_Due__c="2026-11-16T16:00:00.000+0000"),
@@ -447,7 +551,8 @@ def test_late_lead_waits_for_a_person_instead_of_going_back_to_the_same_rep():
     assert one(l, reroute=True).new_owner_id == ROBI
 
 
-@pytest.mark.parametrize("rule", ["sla_breach_requeued", "ambiguous_match_to_queue"])
+@pytest.mark.parametrize("rule", ["sla_breach_requeued", "ambiguous_match_to_queue",
+                                  "territory_queue", "no_queue_configured"])
 def test_the_deadline_check_leaves_a_lead_a_person_handed_over(rule):
     l = lead(OwnerId=BEN, Routing_Rule__c=rule,
              Routing_SLA_Due__c=sf.format_sf_datetime(NOW - timedelta(hours=1)))
@@ -469,6 +574,12 @@ def test_the_note_says_when_the_country_is_a_guess():
     assert "territory is a guess" in one(lead(Country="Atlantis")).note
     for country in ("UK", "GB", "Germany"):
         assert "guess" not in one(lead(Country=country)).note
+
+
+def test_the_clock_starts_when_consent_arrives():
+    held = lead(Company="Unknown", Email="x@gmail.com", Routing_Rule__c="consent_hold",
+                OwnerId="00GRelay_Consent_Hold")
+    assert one(held).sla_due == "2026-11-17T09:00:00.000Z"       # 15:00 + 240 min, day ends 18:00
 
 
 def test_deadline_starts_when_consent_arrives_and_then_stays():
@@ -500,6 +611,16 @@ def test_lead_from_last_night_is_not_late_when_a_rep_gets_it():
     l.update(one(l, org(queue_members={"00GRelay_EMEA": [ANA]}), now=morning).changes)
     assert l["OwnerId"] == ANA
     assert sf.sla_breaches(org([l]), RULES, morning + timedelta(minutes=1)) == []
+
+
+def test_a_work_email_at_a_shared_site_matches_by_name():
+    accounts = [acct("001ACME", "Acme", "linkedin.com/company/acme", owner=ANA),
+                acct("001LI", "LinkedIn Corporation", "https://www.linkedin.com/", owner=BEN),
+                acct("001NF", "Netflix", "netflix.com", owner=BEN)]
+    p = one(lead(Company="LinkedIn", Email="jane@linkedin.com"), org(accounts=accounts))
+    assert (p.account_id, p.match_method) == ("001LI", "fuzzy_name")
+    p = one(lead(Company="N", Email="a@netflix.com"), org(accounts=accounts))
+    assert (p.account_id, p.match_method) == ("001NF", "domain_exact")
 
 
 # --- org I/O ---------------------------------------------------------------
@@ -554,7 +675,8 @@ def test_apply_writes_changes_then_is_idempotent(tmp_path):
 
 
 def test_check_sla_applies_requeue_and_audits(tmp_path):
-    client = FakeClient([lead(OwnerId=ROBI, Routing_SLA_Due__c="2026-11-16T14:00:00.000+0000")])
+    client = FakeClient([lead(OwnerId=ROBI, Routing_Rule__c="round_robin_least_loaded",
+                               Routing_SLA_Due__c="2026-11-16T14:00:00.000+0000")])
     breaches = sf.check_sla(client, apply=True, runs_dir=tmp_path, now=NOW, rules=RULES)
     assert len(breaches) == 1 and client.updates[0][2]["Routing_Rule__c"] == "sla_breach_requeued"
     assert audit.read_tail(1, runs_dir=tmp_path)[0]["stage"] == "sf_sla"

@@ -1489,7 +1489,7 @@ function vModel(v){
   v.innerHTML='';
   const wrap = el('div'); wrap.style.padding='16px 18px 26px';
   const kv = el('div','kv');
-  [['HOLDOUT AUC', fmtAuc(), 'ranking quality on held-out leads'],
+  [['HOLDOUT AUC', fmtAuc(), 'ranking quality on held-out opportunities'],
    ['FEATURES', m.n_features, 'all warehouse-derived'],
    ['TRAIN / TEST', `${m.n_train} / ${m.n_test}`, 'deterministic split, seed 42'],
    ['INTERCEPT', m.intercept.toFixed(4), 'log-odds at the feature mean'],

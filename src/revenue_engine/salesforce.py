@@ -36,7 +36,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from revenue_engine import audit, config
-from revenue_engine.matching import company_form, domain_of, normalize_name, score_names
+from revenue_engine.matching import (
+    different_forms, domain_of, normalize_name, score_names)
 
 DEFAULT_ORG = os.environ.get("RELAY_SF_ORG", "robi-dev")
 QUEUE_PREFIX = "Relay_"
@@ -50,9 +51,9 @@ FREE_MAIL_DOMAINS = {
 }
 
 # A page on one of these says nothing about whose company it is.
-SHARED_HOSTS = FREE_MAIL_DOMAINS | {
-    "facebook.com", "linkedin.com", "instagram.com", "x.com", "twitter.com",
-    "youtube.com", "linktr.ee", "sites.google.com",
+SHARED_SITES = {
+    "facebook.com", "fb.com", "linkedin.com", "instagram.com", "x.com", "twitter.com",
+    "youtube.com", "tiktok.com", "yelp.com", "linktr.ee", "sites.google.com",
 }
 
 DEFAULT_RULES = {
@@ -137,13 +138,18 @@ class SalesforceClient:
 
 # --- small pure helpers -----------------------------------------------------
 
+def is_shared(host: str) -> bool:
+    """facebook.com, m.facebook.com and gmail.com are shared. netflix.com is not x.com."""
+    return host in FREE_MAIL_DOMAINS or any(
+        host == site or host.endswith("." + site) for site in SHARED_SITES)
+
+
 def lead_domain(lead: dict) -> str | None:
     """Company domain for a Lead: work-email domain first, then Website."""
     email_domain = domain_of(lead.get("Email"))
     if email_domain and email_domain not in FREE_MAIL_DOMAINS:
         return email_domain
-    site = domain_of(lead.get("Website"))
-    return None if site in SHARED_HOSTS else site
+    return domain_of(lead.get("Website"))
 
 
 def queue_name(territory: str) -> str:
@@ -222,7 +228,7 @@ class AccountIndex:
         self.by_domain: dict[str, list[dict]] = {}
         for acct in org.accounts:
             dom = domain_of(acct.get("Website"))
-            if dom and dom not in SHARED_HOSTS:
+            if dom and not is_shared(dom):
                 self.by_domain.setdefault(dom, []).append(acct)
 
     def is_customer(self, acct: dict) -> bool:
@@ -272,6 +278,10 @@ def match_lead(lead: dict, org: Org, index: AccountIndex, rules: dict) -> Match:
     same_domain = index.by_domain.get(lead_domain(lead) or "", [])
     if len(same_domain) == 1:
         return Match("matched", "domain_exact", 100.0, same_domain[0])
+    if different_forms(a["Name"] for a in same_domain):
+        # "Nova AG" and "Nova Inc" share a website. A person decides.
+        return Match("ambiguous", "domain_exact", 100.0, candidates=[
+            {"account_id": a["Id"], "name": a["Name"], "score": 100.0} for a in same_domain])
     if len(same_domain) > 1:
         winner, rule = tiebreak(same_domain, index, rules)
         return Match("matched", "domain_exact", 100.0, winner,
@@ -297,8 +307,7 @@ def match_lead(lead: dict, org: Org, index: AccountIndex, rules: dict) -> Match:
         # Two different companies fit equally well. A person decides.
         return Match("ambiguous", "fuzzy_name", top, candidates=candidates)
     same_company = [a for s, a in scored if s >= auto and normalize_name(a["Name"]) == best_name]
-    forms = {company_form(n) for n in [lead["Company"], *(a["Name"] for a in same_company)]}
-    if len(forms - {""}) > 1:
+    if different_forms([lead["Company"], *(a["Name"] for a in same_company)]):
         # "Nova AG" and "Nova Inc" are two legal companies. A person decides.
         return Match("ambiguous", "fuzzy_name", top, candidates=candidates)
     if len(same_company) > 1:
@@ -381,17 +390,36 @@ FALLBACK_RULES = {"no_queue_configured", "account_owner_inactive_to_queue",
                   "fallback_territory_queue"}
 
 
-PERSON_DECIDES = {"ambiguous_match_to_queue", "sla_breach_requeued"}
+# The rules that give a lead to a rep. Every other rule leaves it in a queue, or with
+# its old owner when there is no queue. The deadline check leaves those alone.
+GIVES_TO_REP = {"account_owner", "customer_account_owner", "parent_account_owner",
+                "ultimate_parent_owner", "round_robin_least_loaded", "duplicate_lead_same_owner"}
+
+
+NOT_ROUTED_YET = {None, "", "no_queue_configured"}
 
 
 def is_settled(lead: dict, org: Org) -> bool:
     """A rep owns this lead: the router gave it to them, or they work one of the queues.
 
     Every new Lead has a user as its owner, often the one who takes leads in,
-    so a user as owner is not enough on its own.
+    so a user as owner is not enough on its own. Neither is no_queue_configured:
+    the router wrote that when it had nobody to give the lead to.
     """
     owner = lead.get("OwnerId")
-    return is_user(owner) and (bool(lead.get("Routing_Rule__c")) or owner in org.reps())
+    given = lead.get("Routing_Rule__c") not in NOT_ROUTED_YET
+    return is_user(owner) and (given or owner in org.reps())
+
+
+def lacks_consent(lead: dict, rules: dict) -> bool:
+    """Consent is needed here and there is none on record."""
+    regions = rules["consent"]["regions"]
+    if lead.get("Consent_Given__c") or not regions:
+        return False
+    country = lead.get("Country") or ""
+    # An unknown country could be in a consent region, so it needs consent too.
+    return (not config.is_known_country(country) or config.resolve_territory(
+        country, lead.get("StateCode") or lead.get("State")) in regions)
 
 
 def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetime,
@@ -430,17 +458,20 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
             candidates=match.candidates, duplicate_accounts=match.duplicates,
         )
 
+    def due_from(start):
+        sla = rules["sla_minutes"]
+        hot = account and (index.has_open_opp(account) or index.is_customer(account))
+        minutes = sla["hot"] if hot else sla["matched"] if account else sla["default"]
+        return due_time(territory, rules, start, minutes)
+
     previous_rule = lead.get("Routing_Rule__c")
     consent = rules["consent"]
-    no_consent = not lead.get("Consent_Given__c") and (
-        territory in consent["regions"]
-        # An unknown country could be in a consent region, so it needs consent too.
-        or (bool(consent["regions"]) and not country_known)
-    )
+    no_consent = lacks_consent(lead, rules)
 
     # A lead a rep already owns is settled. Re-running must not shuffle owners.
     # The one exception: a lead this router has never seen still needs consent.
-    if is_settled(lead, org) and not reroute and (previous_rule or not no_consent):
+    if is_settled(lead, org) and not reroute and (
+            previous_rule not in NOT_ROUTED_YET or not no_consent):
         notes[:] = ["settled: a rep already owns this lead"]
         return base("already_routed", lead["OwnerId"], {})
 
@@ -496,20 +527,20 @@ def propose(lead: dict, org: Org, index: AccountIndex, rules: dict, now: datetim
             state.email_owner.setdefault(email, (owner_id, lead["Id"]))
 
     # 6. SLA due time, from how hot the lead is. It is set once and then kept.
-    # No clock runs while consent is missing. It starts when consent arrives.
+    # A lead without consent gets no due time. A held lead gets one when consent arrives.
     due = parse_sf_datetime(lead.get("Routing_SLA_Due__c"))
-    # A lead that waited in a queue past its due time starts again when a rep gets it.
-    late_handover = bool(due and due < now and is_user(owner_id)
-                         and not is_user(lead.get("OwnerId")))
-    if rule == "consent_hold":
+    if no_consent:
         due = None
-    elif due is None or previous_rule == "consent_hold" or late_handover:
-        sla = rules["sla_minutes"]
-        hot = account and (index.has_open_opp(account) or index.is_customer(account))
-        minutes = sla["hot"] if hot else sla["matched"] if account else sla["default"]
-        created = parse_sf_datetime(lead.get("CreatedDate")) or now
-        start = now if previous_rule == "consent_hold" or late_handover else created
-        due = due_time(territory, rules, start, minutes)
+    elif previous_rule == "consent_hold":
+        due = due_from(now)
+    elif due is None:
+        due = due_from(parse_sf_datetime(lead.get("CreatedDate")) or now)
+    # Nobody gets a lead that is already late: if the time has passed when a rep
+    # gets it, the clock starts again then. A lead that stays in a queue stays late.
+    new_to_rep = is_user(owner_id) and (
+        previous_rule not in GIVES_TO_REP or owner_id != lead.get("OwnerId"))
+    if due and due < now and new_to_rep:
+        due = due_from(now)
     sla_due = format_sf_datetime(due) if due else None
 
     note = "; ".join(notes)[:255]
@@ -564,9 +595,12 @@ def sla_breaches(org: Org, rules: dict, now: datetime) -> list[Breach]:
             lead.get("Country") or "", lead.get("StateCode") or lead.get("State"))
         queue = org.queues.get(queue_name(territory))
         with_rep = is_user(lead.get("OwnerId"))
-        # A person gave it to this rep after it waited for a decision. Leave it there.
-        by_hand = lead.get("Routing_Rule__c") in PERSON_DECIDES
-        if with_rep and queue and not by_hand:
+        held = lead.get("Routing_Rule__c") == "consent_hold" and not with_rep
+        if held or lacks_consent(lead, rules):      # not to be worked now
+            continue
+        # Only take back a lead this router gave out. One that a person took or
+        # handed out from a queue still has the queue's rule, and it stays.
+        if with_rep and queue and lead.get("Routing_Rule__c") in GIVES_TO_REP:
             changes = {"OwnerId": queue["Id"], "Routing_Rule__c": "sla_breach_requeued",
                        "Routing_Note__c": f"unworked {late} min past SLA; requeued"[:255]}
             out.append(Breach(lead["Id"], lead.get("Name") or "", lead["OwnerId"], late,

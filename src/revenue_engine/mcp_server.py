@@ -82,7 +82,7 @@ def lookup_account(query: str) -> dict[str, Any]:
     Calls the SAME matcher the pipeline uses (matching.match_account), so
     the status, score and candidate policy here are exactly what a lead
     with this company/domain would get: matched | ambiguous | no_match,
-    with candidates only inside the ambiguous band.
+    with candidates only when the status is ambiguous.
     Missing data artifacts return a structured error dict, never a traceback.
     """
     try:

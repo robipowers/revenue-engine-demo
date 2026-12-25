@@ -6,8 +6,8 @@ goes ambiguous and falls through to the tie-break, one that matches nothing and
 escalates. They are teaching examples and this module never touches them.
 
 What this adds is volume, so the routing surfaces have something real to show:
-eight reps instead of two with any load, four territories that all light up, and
-an audit log whose rows differ from each other.
+seven reps with load instead of two (the eighth is on vacation), four
+territories that all light up, and an audit log whose rows differ from each other.
 
 Honesty contract: this fabricates INPUTS only — the same thing
 `warehouse.rebuild` already does for accounts, contacts and activities. Every

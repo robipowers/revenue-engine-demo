@@ -2,7 +2,7 @@
 
 A lead comes in. The router finds the account it belongs to and picks the owner or the territory queue. It is a dry run by default. No lead gets an owner until a person says so: `--approve` in the offline run, `--apply` in Salesforce. Every decision goes in a log with the rule that fired. It routes Leads in Salesforce through the Salesforce CLI, and it runs offline on the data in this repo.
 
-244 tests. Python, DuckDB, SQL, the Salesforce CLI and an MCP server.
+More than 240 tests. Python, DuckDB, SQL, the Salesforce CLI and an MCP server.
 
 ## Try it
 
@@ -52,12 +52,11 @@ vacation, a messy company name that goes ambiguous and falls through to the
 tie-break, and one that matches nothing, so the router proposes a new account.
 
 `lead_g*.json` are generated, so the routing surfaces have a real book behind
-them — eight reps with load instead of two, four territories that all light up,
+them — seven reps with load instead of two, four territories that all light up,
 and an audit log whose rows differ from one another:
 
 ```
 uv run python -m revenue_engine.leadgen --generate 40 --run
-uv run python -m revenue_engine.leadgen --clean
 ```
 
 To start again from a clean history, use one command. The audit log is
@@ -68,12 +67,17 @@ book once, ending with the three hand-written leads:
 uv run python -m revenue_engine.leadgen --reset-demo
 ```
 
+The log that ships with the repo is from August 9, before the name rule below got
+stricter. One lead in it (L-2021) shows the older result, and three that match nothing
+show a slightly lower score. `--reset-demo` writes a new log.
+
 This fabricates **inputs only**, exactly as `warehouse --rebuild` already does
 for accounts and activities. Every score, assignment and audit record is still
 produced by running the real pipeline over those leads. The generator also
 re-checks each lead against the real matcher before keeping it, so the path mix
-it reports is measured rather than assumed, and `--clean` removes the generated
-batch without touching the three hand-written leads.
+it reports is measured rather than assumed. `--clean` removes the generated
+batch without touching the three hand-written leads. Run `--generate 40` again
+before the next `--reset-demo`, because a removed batch cannot be replayed.
 
 Flags: `--approve` applies the proposed assignment, `--reject` sends it to human review, `--renew` replaces a proposal that is still waiting, `--fresh` resets round-robin rotation state (never the audit log), `--llm` enables the two LLM judgment steps. The LLM path needs both `ANTHROPIC_API_KEY` and the `anthropic` package, installed via the optional extra:
 
@@ -126,7 +130,7 @@ uv run python -m revenue_engine.salesforce --lead <LeadId> --apply
 - **Where it gets its information:** unconverted Leads, Accounts, active users and the `Relay_*` queues, read with SOQL through `sf data query`. Org alias `robi-dev`, or set `RELAY_SF_ORG`.
 - **What it writes on the Lead:** `OwnerId`, `Matched_Account__c` (a lookup to Account, because a standard Lead has no link to one), `Routing_Rule__c` (which rule set the owner), `Routing_Note__c` (the match detail and the reason) and `Routing_SLA_Due__c`.
 - **What a person still checks:** doubtful matches, leads in the consent hold queue, late leads, and anything with `fallback_used`. That flag is also on every lead it routes from a country it does not know, and the Routing Note says the territory is a guess.
-- **Audit:** `sf_match`, `sf_route`, `sf_write` and `sf_sla` records in `runs/audit.jsonl`. A second `--apply` writes nothing (`no_change`). If Salesforce refuses one write, the log says `write_failed` and the run goes on with the next lead.
+- **Audit:** `sf_match`, `sf_route`, `sf_write` and `sf_sla` records in `runs/audit.jsonl`. A second `--apply` writes nothing (`no_change`) for a lead the router already gave to a rep. A lead still waiting in a queue is decided again, so it moves when a rep has room or already has the same person's other lead. If Salesforce refuses one write, the log says `write_failed` and the run goes on with the next lead.
 - **Org setup:** `salesforce/force-app` holds five Lead fields, five queues, a list view and a permission set. Deploy with `sf project deploy start --source-dir force-app -o <org>` from `salesforce/`, then `sf org assign permset --name Relay_Routing -o <org>`.
 
 Rules, in the order they run. The thresholds, tiebreakers, consent regions, working hours, lead cap and deadlines live in `config/routing.json`, so they change without a code change. The list of countries is in `src/revenue_engine/config.py`.
@@ -137,13 +141,13 @@ Rules, in the order they run. The thresholds, tiebreakers, consent regions, work
 | Duplicate lead | A lead whose email already belongs to a lead a rep owns goes to that same rep. | `duplicate_lead_same_owner` |
 | Match | Existing Contact email, then exact domain, then fuzzy name. Free-mail domains and shared sites such as facebook.com are ignored. | (in Routing Note) |
 | Duplicate accounts | Several accounts for the same company are resolved by ordered tiebreakers: open opportunity, customer, latest activity, oldest account. | (in Routing Note) |
-| Doubtful match | Two companies tied, a score between 70 and 90, or only part of the name. Never guessed. The lead waits in the queue for a person, with the candidates listed, even when a rep is free. | `ambiguous_match_to_queue` |
+| Doubtful match | Two companies tied, two legal forms on one website, a score between 70 and 90, or only part of the name. Never guessed. The lead waits in the queue for a person, with the candidates listed, even when a rep is free. | `ambiguous_match_to_queue` |
 | Owner | The matched account's owner. If that user is inactive, the first active owner up the parent chain. `hierarchy.mode: ultimate_parent` sends everything to the top of the hierarchy instead. | `account_owner`, `customer_account_owner`, `parent_account_owner`, `ultimate_parent_owner` |
 | Queue | No account owner: the territory queue. | `territory_queue` |
 | Assign | Inside a queue: the least-loaded member who is active, inside working hours and under the open-lead cap. Otherwise the lead waits in the queue and the note says why. | `round_robin_least_loaded` |
-| SLA | Due time: 15 minutes for a customer or an account with an open opportunity, 60 for any other match, 240 otherwise. The clock starts when the lead is created, or when consent arrives, and it only runs in working hours. | `Routing_SLA_Due__c` |
+| SLA | Due time: 15 minutes for a customer or an account with an open opportunity, 60 for any other match, 240 otherwise. The clock starts when the lead is created, or when consent arrives, and it only runs in working hours. If that time has already passed when the router gives the lead to a rep, the clock starts again, so nobody gets a lead that is late. | `Routing_SLA_Due__c` |
 
-A lead owned by a rep in one of the territory queues, or one this router already gave to a rep, is settled: a run does not move it (`--reroute` overrides). Consent still comes first for a lead the router has not seen before. Leads waiting in a queue are re-decided every run, so they drain to reps when hours open or consent arrives. Two kinds stay for a person: doubtful matches, and leads taken back from a rep after a missed deadline. When a person hands one of these to a rep, the deadline check leaves it with that rep.
+A lead owned by a rep in one of the territory queues, or one this router already gave to a rep, is settled: a run does not move it (`--reroute` overrides). Consent still comes first for a lead the router has not seen before. Leads waiting in a queue are re-decided every run, so they drain to reps when hours open or consent arrives. Two kinds stay for a person: doubtful matches, and leads taken back from a rep after a missed deadline. The deadline check only takes back a lead the router gave out. A lead that the router left in a queue, and that a rep takes or a person hands out, stays with that rep. A lead that a person moves from one rep to another, directly or through a queue, keeps its old deadline, so the check can still take it back.
 
 ```
 uv run python -m revenue_engine.salesforce --sla           # unworked leads past their due time
@@ -159,9 +163,13 @@ Limits:
 - `--apply` decides again on the org as it is at that moment, so a lead can go to a different rep than in an earlier dry run. The log records each write, not who ran it.
 - It reads every unconverted lead, closed ones included, and does not look at Status. On an org with working leads, start with `--lead`.
 - Two names that differ by one short word can still score above 90: "Delta Dental of Ohio" matches "Delta Dental of Iowa" at 90 when Ohio has no account. Raise `auto_threshold` in `config/routing.json` for a list with many sister companies.
-- A late lead goes back to the queue with its old due time, and gets a new one when it is handed to a rep. Sending it straight to a different rep needs a new field for the last owner.
+- A late lead goes back to the queue, and a person decides who gets it. It keeps its old due time then, so the report still shows it as late. Sending it straight to a different rep needs a new field for the last owner.
 - Writes go one record at a time through the CLI. Fine for a demo; a production version would use the Bulk API.
 - No propensity scoring in the org (the model's features live in the demo warehouse), no lead conversion, no buying groups or partner routing.
+- When a rep leaves the company, the lead stays with that rep until a person moves it, someone runs `--reroute`, or the deadline check takes it back. When consent is withdrawn after a rep got the lead, it stays until a person moves it or someone runs `--reroute`.
+- `--sla` leaves out a lead while its consent is missing or withdrawn. When consent comes back for a lead that a rep already has, the old due time still counts. A lead that a person takes from the consent hold queue by hand gets no deadline.
+- A lead that found no queue (`no_queue_configured`) is decided again on every run until it has an owner or a queue, even if a person gave it to someone who works none of the territory queues.
+- The router never empties a field. If a match becomes doubtful later, `Matched_Account__c` still shows the earlier account until a person changes it.
 - Consent is one checkbox. Real consent rules differ by country and by channel.
 - Salesforce's own duplicate rule blocks creating a Lead whose email matches an existing Contact, so the Contact-email match path could not be shown in this org.
 

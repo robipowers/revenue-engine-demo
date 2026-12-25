@@ -3,7 +3,8 @@
 Policy: score >= 90 auto-match; 70-89 ambiguous (candidates go to the U4
 judgment step); < 70 no-match (new-account path). Deterministic — no LLM here.
 A name that is only part of the other one ("Delta" and "Delta Dental") never
-reaches 90, so it is always ambiguous.
+reaches 90, so it is always ambiguous. Two different legal forms ("Nova AG" and
+"Nova Inc") are ambiguous at any name score.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ AMBIGUOUS_THRESHOLD = 70.0
 _LEGAL_SUFFIXES = {
     "inc", "llc", "ltd", "corp", "corporation", "incorporated", "limited", "co",
     "plc", "pty", "gmbh", "ag", "kg", "ab", "bv", "nv", "sa", "sarl", "srl",
+    "llp", "oy", "aps",
 }
 
 
@@ -36,23 +38,42 @@ class MatchResult:
     candidates: list[dict] = field(default_factory=list)
 
 
+def _split_name(name: str) -> tuple[list[str], list[str]]:
+    """(brand words, legal suffixes): "Nova Trading B.V." -> (["nova", "trading"], ["bv"])."""
+    # A legal form typed with dots at the end is the same form: "B.V." is "bv".
+    # Initials in the name itself are left alone. "J.D." and "R.J." are two companies.
+    def close_up(found):
+        joined = found.group().replace(".", "")
+        return joined if joined in _LEGAL_SUFFIXES else found.group()
+
+    closed = re.sub(r"\b[^\W\d_](?:\.[^\W\d_])+(?=\W*$)", close_up, name.lower())
+    words = re.sub(r"[^\w\s]", " ", closed).split()
+    end = len(words)
+    while end > 1 and words[end - 1] in _LEGAL_SUFFIXES:
+        end -= 1
+    return words[:end], words[end:]
+
+
 def normalize_name(name: str) -> str:
     """Lowercase, strip punctuation, drop trailing legal suffixes."""
-    cleaned = re.sub(r"[^\w\s]", " ", name.lower())
-    tokens = cleaned.split()
-    while tokens and tokens[-1] in _LEGAL_SUFFIXES:
-        tokens.pop()
-    return " ".join(tokens)
+    return " ".join(_split_name(name)[0])
 
 
-_SAME_FORM = {"incorporated": "inc", "corporation": "corp", "limited": "ltd"}
+_SAME_FORM = {"incorporated": "inc", "corporation": "corp", "limited": "ltd", "pty": "ltd"}
 
 
-def company_form(name: str) -> str:
-    """The legal form a name ends with: "Nova AG" -> "ag", "Nova" -> ""."""
-    words = re.sub(r"[^\w\s]", " ", name.lower()).split()
-    last = words[-1] if words else ""
-    return _SAME_FORM.get(last, last) if last in _LEGAL_SUFFIXES else ""
+def company_forms(name: str) -> frozenset[str]:
+    """The legal forms a name ends with: "Nova GmbH & Co. KG" -> {"gmbh", "kg"}, "Nova" -> {}.
+
+    "Co" counts only when it stands alone: "Nova Co., Ltd." -> {"ltd"}, "Nova & Co" -> {"co"}.
+    """
+    forms = frozenset(_SAME_FORM.get(w, w) for w in _split_name(name)[1])
+    return forms - {"co"} or forms
+
+
+def different_forms(names) -> bool:
+    """True for "Nova AG" and "Nova Inc". False for "Nova Inc" and plain "Nova"."""
+    return len({company_forms(n) for n in names} - {frozenset()}) > 1
 
 
 def domain_of(value: str | None) -> str | None:
@@ -124,7 +145,10 @@ def match_records(
     scored.sort(key=lambda c: (-c["score"], c["account_id"]))
     best = scored[0]
 
-    if best["score"] >= AUTO_MATCH_THRESHOLD:
+    same_name = [c["name"] for c in scored if c["score"] >= AUTO_MATCH_THRESHOLD
+                 and normalize_name(c["name"]) == normalize_name(best["name"])]
+    # "Nova AG" and "Nova Inc" are two legal companies, so that is never sure.
+    if best["score"] >= AUTO_MATCH_THRESHOLD and not different_forms([name, *same_name]):
         return MatchResult(
             status="matched",
             account_id=best["account_id"],

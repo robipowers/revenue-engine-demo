@@ -99,10 +99,29 @@ def test_part_of_a_name_is_ambiguous_not_matched(con):
 
 @pytest.mark.parametrize("typed,account", [
     ("Meter House", "Meterhouse"), ("Pine Metric", "Pinemetric"), ("Meterhouse GmbH", "Meterhouse"),
+    ("Meterhouse B.V.", "Meterhouse"), ("Meterhouse L.L.C.", "Meterhouse"),
 ])
 def test_a_space_or_a_company_form_does_not_lose_the_match(con, typed, account):
     result = matching.match_account(con, name=typed)
     assert result.status == "matched" and result.account_name == account
+
+
+def test_two_legal_forms_are_never_a_sure_match():
+    records = [{"id": 0, "name": "Meterhouse Inc", "domain": None},
+               {"id": 1, "name": "Meterhouse GmbH", "domain": None}]
+    for accounts, name in ((records, "Meterhouse GmbH"), (records[:1], "Meterhouse GmbH"),
+                           (records, "Meterhouse")):
+        result = matching.match_records(accounts, name=name)
+        assert result.status == "ambiguous" and result.candidates
+
+
+@pytest.mark.parametrize("typed,account", [
+    ("J.D. Roofing", "R.J. Roofing"), ("JD Roofing", "R.J. Roofing"),
+    ("D.C. Electric", "R.D. Electric"), ("A.B.C. Plumbing", "A & B Plumbing"),
+    ("Lido Spa", "Lido S.p.A."), ("Plan A/B", "Plan")])
+def test_initials_are_not_closed_up(typed, account):
+    result = matching.match_records([{"id": 0, "name": account, "domain": None}], name=typed)
+    assert result.status == "ambiguous"
 
 
 def test_unknown_domain_falls_through_to_fuzzy(con):
