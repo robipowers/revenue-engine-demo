@@ -2,7 +2,7 @@
 
 A lead comes in. The router finds the account it belongs to and picks the owner or the territory queue. It is a dry run by default. No lead gets an owner until a person says so: `--approve` in the offline run, `--apply` in Salesforce. Every decision goes in a log with the rule that fired. It routes Leads in Salesforce through the Salesforce CLI, and it runs offline on the data in this repo.
 
-231 tests. Python, DuckDB, SQL, the Salesforce CLI and an MCP server.
+244 tests. Python, DuckDB, SQL, the Salesforce CLI and an MCP server.
 
 ## Try it
 
@@ -151,7 +151,7 @@ uv run python -m revenue_engine.salesforce --sla --apply   # send a rep's breach
 uv run python -m revenue_engine.salesforce --bench 5000    # time matching + routing, no org needed
 ```
 
-Measured 2026-12-24 on a 2021 MacBook Pro: 5,000 generated leads against 2,000 accounts in 5.6 seconds, matching and routing only, no org calls.
+Measured 2026-12-24 on a 2021 MacBook Pro: 5,000 generated leads against 2,000 accounts in about 7 seconds, matching and routing only, no org calls.
 
 Limits:
 
